@@ -5,13 +5,14 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using DPorch.Logging;
+using DPorch.Runtime.Networking.Security;
 
 namespace DPorch.Runtime.Networking;
 
 // TODO: Add better timeout logic
 /// <summary>
-///     Broadcasts UDP beacon messages and listens for TCP connection requests from <see cref="UdpFinder" />
-///     instances until the required number of finders connect or cancellation is requested.
+///     Broadcasts UDP beacon messages and runs the discovery handshake with each <see cref="UdpFinder" /> that
+///     connects over TCP, until the required number of finders are accepted or cancellation is requested.
 /// </summary>
 /// <param name="beaconName"> The unique identifier for this beacon used in discovery messages. </param>
 /// <param name="ackMsg"> The acknowledgement message sent back to finders upon successful connection. </param>
@@ -20,6 +21,10 @@ namespace DPorch.Runtime.Networking;
 /// </param>
 /// <param name="discoveryPort"> The UDP port used for broadcasting beacon discovery messages. </param>
 /// <param name="outNetIfaces"> The network interface names to use for broadcasting. </param>
+/// <param name="graphSecret">
+///     The shared graph secret finders must prove they hold, or <c> null </c> to accept unauthenticated finders
+///     that also run without one.
+/// </param>
 /// <param name="stepCancelTkn"> Cancellation token to stop discovery operations. </param>
 /// <param name="log"> The logger used for diagnostic output. </param>
 public class UdpBeacon(
@@ -28,12 +33,12 @@ public class UdpBeacon(
     int reqFinderCount,
     int discoveryPort,
     string[] outNetIfaces,
+    byte[]? graphSecret,
     CancellationToken stepCancelTkn,
     ILogger log) : IDisposable
 {
     #region Constants
 
-    const int ConnectionStreamBufferSize = 1024;
     const int UdpMessageIntervalMs = 250;
     const int TimeoutMinutes = 10;
 
@@ -44,7 +49,8 @@ public class UdpBeacon(
     readonly string _beaconName = beaconName;
     readonly int _reqFinderCount = reqFinderCount;
     readonly byte[] _ackMsg = ackMsg;
-    readonly Dictionary<string, string> _finderMsgMap = [];
+    readonly Dictionary<Guid, HandshakeRequest> _finderMap = [];
+    readonly HashSet<string> _warnedRejections = [];
     Exception? _loopTaskEx;
     bool _isDisposed;
 
@@ -53,18 +59,24 @@ public class UdpBeacon(
     #region Client API
     
     /// <summary>
-    ///     Broadcasts UDP messages and collects messages from <see cref="UdpFinder" /> instances until
-    ///     the required number of unique connections is reached or cancellation is requested.
+    ///     Broadcasts UDP messages and collects handshake requests from <see cref="UdpFinder" /> instances until
+    ///     the required number of unique finders is reached or cancellation is requested.
     /// </summary>
     /// <returns>
-    ///     Messages received from unique finders. Contains exactly <c>reqFinderCount</c> messages
+    ///     The handshake request of each accepted finder. Contains exactly <c>reqFinderCount</c> requests
     ///     on success, or fewer if cancelled.
     /// </returns>
     /// <remarks>
-    ///     Not thread-safe - call once per instance. The beacon is automatically disposed after completion.
+    ///     <para>
+    ///         Not thread-safe - call once per instance. The beacon is automatically disposed after completion.
+    ///     </para>
+    ///     <para>
+    ///         A connection whose handshake fails (wrong or missing graph secret, malformed or stalled peer) is
+    ///         logged and ignored, so it neither counts as a finder nor stops discovery.
+    ///     </para>
     /// </remarks>
     /// <exception cref="InvalidOperationException">
-    ///     Thrown when beacon is already disposed or when duplicate finder connections are detected.
+    ///     Thrown when beacon is already disposed.
     /// </exception>
     /// <exception cref="TaskCanceledException">
     ///     Thrown when cancellation is requested via the cancellation token.
@@ -72,7 +84,7 @@ public class UdpBeacon(
     /// <exception cref="AggregateException">
     ///     Thrown when errors occur in both the discovery loop and background messaging thread.
     /// </exception>
-    public async Task<IReadOnlyList<string>> DiscoverAsync()
+    public async Task<IReadOnlyList<HandshakeRequest>> DiscoverAsync()
     {
         if (_isDisposed)
             throw new InvalidOperationException("UDP Beacon disposed");
@@ -101,7 +113,7 @@ public class UdpBeacon(
                 "and accepting connections on port {ListenerPort}", _beaconName, discoveryPort, listenerPort);
 
             // While unique connection count has not been reached and  
-            while (_finderMsgMap.Count < _reqFinderCount)
+            while (_finderMap.Count < _reqFinderCount)
             {
                 if (_loopTaskEx != null)
                     throw new AggregateException("Error occurred in UDP messaging loop", _loopTaskEx);
@@ -115,16 +127,17 @@ public class UdpBeacon(
 
                 if (finderClient != null && finderEp != null)
                 {
-                    // Get message sent by finder and then send an acknowledgement to it
-                    var finderMsg = await GetUdpFinderMessage(finderClient);
+                    // Only a finder that completes the handshake learns the acknowledgement and counts as found
+                    var request = await TryGetHandshakeRequest(finderClient, finderEp);
 
-                    log.Trace("Received message from finder at {Endpoint}: {FinderMsg}", finderEp, finderMsg);
+                    if (request != null)
+                    {
+                        // A finder that missed the acknowledgement retries with the same Guid, so replace it
+                        _finderMap[request.Source.Guid] = request;
 
-                    // If finder already mapped an error occurred and user's app won't function properly
-                    if (!_finderMsgMap.TryAdd(finderEp, finderMsg))
-                        throw new InvalidOperationException($"Received message from pipeline with invalid state:  {finderMsg}");
-
-                    log.Trace("Found by unique UDP finder sent message with socket bound to {Endpoint}", finderEp);
+                        log.Trace("Found by UDP finder of pipeline {Name} with socket bound to {Endpoint}",
+                            request.Source.Name, finderEp);
+                    }
                 }
 
                 finderClient?.Close();
@@ -154,7 +167,7 @@ public class UdpBeacon(
             ThrowIfAggregateException(thisFuncEx);
         }
 
-        return _finderMsgMap.Values.ToImmutableList();
+        return _finderMap.Values.ToImmutableList();
     }
 
     async Task UdpMessagingLoop(string selfName, byte[] beaconInfoBytes, CancellationToken taskCancelTkn)
@@ -211,17 +224,29 @@ public class UdpBeacon(
         return (client, ep);
     }
 
-    async Task<string> GetUdpFinderMessage(TcpClient finderClient)
+    async Task<HandshakeRequest?> TryGetHandshakeRequest(TcpClient finderClient, string finderEp)
     {
-        await using var stream = finderClient.GetStream();
+        // Read now, because the socket is already disposed of by the time a failed handshake is handled
+        var finderAddr = (finderClient.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? finderEp;
 
-        var buffer = new byte[ConnectionStreamBufferSize];
-        var bytesRead = await stream.ReadAsync(buffer, 0, ConnectionStreamBufferSize, stepCancelTkn);
-        var finderMsg = Encoding.UTF8.GetString(buffer, 0, bytesRead);
+        try
+        {
+            await using var stream = finderClient.GetStream();
 
-        // Send acknowledgement message with any vital/useful data if needed
-        await stream.WriteAsync(_ackMsg, stepCancelTkn);
-        return finderMsg;
+            // The acknowledgement is only sent to a finder that passes the handshake
+            return await DiscoveryHandshake.RespondAsync(stream, _beaconName, _ackMsg, graphSecret, stepCancelTkn);
+        }
+        catch (HandshakeException ex)
+        {
+            // Anyone on the network can connect, so a failed handshake must not end discovery
+            // A finder retries every few seconds, so each machine is only warned about once per reason
+            var lvl = _warnedRejections.Add($"{finderAddr}|{ex.Message}") ? LogLevel.Warning : LogLevel.Debug;
+
+            log.Write(lvl, "UDP beacon '{BeaconName}' rejected a connection from {Endpoint}: {Reason}", _beaconName,
+                finderEp, ex.Message);
+
+            return null;
+        }
     }
 
     void ThrowIfAggregateException(Exception? thisFuncEx)

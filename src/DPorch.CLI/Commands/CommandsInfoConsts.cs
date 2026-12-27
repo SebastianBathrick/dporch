@@ -36,9 +36,12 @@ internal static class CommandsInfo
     // Settings Descriptions
     public const string RunLogLevelDescription = "Set minimum log level";
     public const string RunConfigsDescription = "Pipeline configuration file(s) to execute";
+    public const string RunInsecureDescription =
+        "Run without a graph secret. Pipelines are not authenticated and their messages are not encrypted";
 
     // Settings Options
     public const string RunLogLevelOption = "-l|--log-level";
+    public const string RunInsecureOption = "--insecure";
     public const string RunConfigsArgument = "[configs]";
 
     #endregion
@@ -53,8 +56,13 @@ internal static class CommandsInfo
     public const string PrefsCommandExample4 = "prefs -o";
     public const string PrefsCommandExample5 = "prefs -f";
     public const string PrefsCommandExample6 = "prefs";
+    public const string PrefsCommandExample7 = "prefs -g";
+    public const string PrefsCommandExample8 = "prefs -s";
 
     // Settings Descriptions
+    public const string PrefsGenerateSecretDescription =
+        "Generate a new graph secret and display it so it can be copied to the other machines";
+    public const string PrefsEnterSecretDescription = "Enter a graph secret that was generated on another machine";
     public const string PrefsNewFileDescription = "Create a new preferences file, overwriting existing one if present";
     public const string PrefsPythonDllPathDescription = "Path to the Python DLL";
     public const string PrefsInNetInterfaceDescription = "Select input network interface";
@@ -69,6 +77,8 @@ internal static class CommandsInfo
     public const string PrefsOutNetInterfacesOption = "-o|--out-net-ifaces";
     public const string PrefsDiscoverPortOption = "-d|--discover-port";
     public const string PrefsShowPathOption = "-f|--file";
+    public const string PrefsGenerateSecretOption = "-g|--generate-secret";
+    public const string PrefsEnterSecretOption = "-s|--secret";
 
     #endregion
 }

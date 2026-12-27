@@ -40,4 +40,12 @@ internal partial record UserPreferences
     [Category(NetworkSettingsCategory)]
     [Display(Name = DiscoveryPortName, Description = DiscoveryPortDescription)]
     public int DiscoveryPort { get; set; } = DefaultDiscoveryPort;
+
+    /// <summary>
+    ///     Secret shared by every machine in a pipeline graph, as Base64 text. Pipelines only connect to pipelines
+    ///     that hold the same secret and encrypt the messages they exchange. Empty until generated or entered.
+    /// </summary>
+    [Category(NetworkSettingsCategory)]
+    [Display(Name = GraphSecretName, Description = GraphSecretDescription)]
+    public string GraphSecret { get; set; } = string.Empty;
 }

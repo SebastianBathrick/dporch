@@ -4,6 +4,7 @@ DPorch is a distributed pipeline orchestration framework written in C# for build
 * **Pipeline Execution** - Each pipeline is a network node that independently runs user-generated Python code in its own continuous iteration loop, processing data as it arrives and immediately beginning the next iteration after sending results.
 * **Script Chaining** - Each pipeline is defined by a JSON config containing an ordered list of Python scripts that execute sequentially in each iteration. Each script defines a step() function that receives the previous script’s output as input, with the final script’s return value sent to connected target pipelines.
 * **Pipeline Communication** - Pipelines discover each other on the local network using names defined in their configs and establish TCP connections. Data is automatically serialized, transmitted, and deserialized, then provided to the target pipelines' first scripts as input. When a pipeline receives data from source(s), values are provided as a dictionary with keys matching source pipeline name(s) (e.g., input["rand_num"], input["adder"]).
+* **Secured Links** - Pipelines only connect to pipelines that hold the same graph secret, and every message between them is encrypted, authenticated, and numbered so that forged, replayed, and missed messages are detected.
 
 ### Technologies
 
@@ -12,6 +13,7 @@ DPorch is a distributed pipeline orchestration framework written in C# for build
 - **NetMQ**, TCP/UDP (System.Net.Sockets)
 - **JSON** configuration (System.Text.Json)
 - **pickle** module
+- **AES-256-GCM**, ECDH & HKDF (System.Security.Cryptography)
 
 ## Table of Contents
 - [Prerequisites](#prerequisites)
@@ -26,11 +28,17 @@ DPorch is a distributed pipeline orchestration framework written in C# for build
   - [One Source to Multiple Targets](#one-source-to-multiple-targets)
   - [Multiple Sources to One Target](#multiple-sources-to-one-target)
   - [Diamond Pipeline Topology Example](#diamond-pipeline-topology-example)
+  - [Graph Secret and Message Security](#graph-secret-and-message-security)
 
 # Prerequisites
 
-- **.NET 9.0 SDK or later** - [Download here](https://dotnet.microsoft.com/download)
+- **.NET 10 SDK or later** - [Download here](https://dotnet.microsoft.com/download/dotnet/10.0)
+  - Required to build. The projects target .NET 9.0 but are written in C# 14, which the .NET 9 SDK cannot compile
   - Verify installation: `dotnet --version`
+
+- **.NET 9.0 Runtime** - [Download here](https://dotnet.microsoft.com/download/dotnet/9.0)
+  - Required to run `dporch` and the tests
+  - Verify installation: `dotnet --list-runtimes`
   
 - **Python 3.7 or later** - [Download here](https://www.python.org/downloads/)
   - Verify installation: `python --version`
@@ -82,7 +90,7 @@ Please enter Python v3.7+ DLL path: C:\Users\Name\AppData\Local\Programs\Python\
 ```
 
 **Input Network Interface**  
-Select the interface where pipelines will listen for incoming TCP connections. Use arrow keys to navigate, then press `ENTER`:
+Select the interface where pipelines will listen for incoming TCP connections. It must have a non-loopback IPv4 address, so the loopback interface cannot be used. Use arrow keys to navigate, then press `ENTER`:
 ```
 Select input network interface:
 > Wi-Fi
@@ -92,7 +100,7 @@ Select input network interface:
 ```
 
 **Output Network Interfaces**  
-Select one or more interfaces that pipelines will scan to discover other pipelines. Use arrow keys to navigate and `SPACEBAR` to select. Press `ENTER` when done:
+Select one or more interfaces where pipelines will broadcast UDP discovery messages so other pipelines can find them. Use arrow keys to navigate and `SPACEBAR` to select. Press `ENTER` when done:
 ```
 Select output network interfaces:
 > [X] Wi-Fi
@@ -108,7 +116,42 @@ Please enter service discovery port (1-65535) (5557): 5557
 Saved: Discovery port: 5557
 Preferences file setup complete!
 ```
-## 4. Create Your First Pipelines
+
+> [!NOTE]
+> The remaining steps call the built executable `dporch`, which `dotnet build` places in `src\DPorch.CLI\bin\Debug\net9.0\`. Add that directory to your `PATH`, or replace `dporch` with `dotnet run --project <path to repository>\src\DPorch.CLI --`.
+
+## 4. Set the Graph Secret
+
+Pipelines only connect to pipelines that hold the same **graph secret**, and they use it to encrypt everything they send each other. Every machine that runs part of the same pipeline graph needs the same secret.
+
+On **one** machine, generate a secret:
+```powershell
+dporch prefs -g
+```
+
+The secret is saved in that machine's preferences and displayed once:
+```
+Saved: Graph secret
+Enter this value on every other machine in the graph using prefs -s. Anyone who has it can join the graph, so share it privately:
+
+<44-character secret>
+```
+
+On **every other** machine, enter that value:
+```powershell
+dporch prefs -s
+```
+```
+Paste the graph secret: ********************************************
+Saved: Graph secret
+```
+
+If all of your pipelines run on one machine, generating the secret is all you need to do.
+
+> [!NOTE]
+> `dporch run` refuses to start a pipeline that has sources or targets until a graph secret is set. See [Graph Secret and Message Security](#graph-secret-and-message-security) for details and for how to run without one.
+
+## 5. Create Your First Pipelines
 
 This section shows you how to create two pipelines that communicate across machines.
 
@@ -188,7 +231,7 @@ For more complex pipeline topologies and advanced features, continue reading the
 # Command Line Interface
 DPorch is controlled using an option-based CLI. To run a command, you use DPorch’s executable path and follow it with options. To see a list of available commands, type into the terminal:
 ```powershell
-PS C:\ dporch --help
+PS C:\> dporch --help
 ```
 The following will be displayed:
 ```powershell
@@ -212,14 +255,23 @@ COMMANDS:
 ```
 To see more information about a specific command type into the terminal:
 ```powershell
-dporch <COMMAND --help
+dporch <COMMAND> --help
 ```
+
+Options related to the [graph secret](#graph-secret-and-message-security):
+
+| Command | Description |
+|---|---|
+| `dporch prefs -g` (`--generate-secret`) | Generates a new graph secret, saves it, and displays it once so it can be copied to the other machines. Asks for confirmation before replacing an existing secret. |
+| `dporch prefs -s` (`--secret`) | Prompts for a graph secret generated on another machine. The input is hidden. |
+| `dporch prefs` | Lists all preferences. The graph secret is shown only as `(set)` or `(not set)`. |
+| `dporch run <configs> --insecure` | Runs without a graph secret. Pipelines are not authenticated and their messages are not encrypted. |
 
 # Pipeline Configurations
 
 To create a new pipeline configuration, use the `init` command.
 ```
-PS C:\ dporch init
+PS C:\> dporch init
 Created: C:\Computer\config.json
 ```
 
@@ -405,6 +457,9 @@ The script maintains an `elapsed_time` accumulator that adds the `delta_time` fr
 # Pipeline Communication
 
 A DPorch pipeline can send output data to zero or more target pipelines and receive input data from zero or more source pipelines, enabling flexible network topologies.
+
+> [!NOTE]
+> In [/examples](/examples), the configurations of pipelines without sources also list `..\\iteration_rate_limiter.py` as their first script, which pauses each iteration for one second. It is left out of the listings below for brevity.
 
 ## One Source to Multiple Targets
 
@@ -740,6 +795,37 @@ Notice how `pipeline_d` only processes data after receiving input from both `pip
 - `pipeline_b` doubles it to 6
 - `pipeline_c` squares it to 9
 - `pipeline_d` receives both and adds them: 6 + 9 = 15
+
+## Graph Secret and Message Security
+
+Pipeline input is deserialized with Python's `pickle` module, which can run arbitrary code while loading data. A pipeline must therefore only accept data from pipelines you trust. DPorch enforces this with a **graph secret**: a random 256-bit key that every machine in a pipeline graph shares.
+
+**Setting it up**
+
+1. Run `dporch prefs -g` on one machine. It saves a new secret and displays it once.
+2. Run `dporch prefs -s` on every other machine and paste the value. The prompt hides the input, which keeps the secret off the screen and out of your shell history.
+
+The secret is stored in the preferences file (`dporch prefs -f` shows its location) and is never displayed again. To change it, generate a new one and enter it on the other machines again. Pipelines that still hold the old secret will no longer connect.
+
+**What it does**
+
+* **Only pipelines with the same secret connect.** During discovery, the source and the target pipeline each prove to the other that they hold the secret. A pipeline without it can neither send data to your pipelines nor receive their output.
+* **Every message is encrypted and authenticated.** Each sending pipeline creates a new key every time it starts and hands it to its targets during discovery. Messages are encrypted with AES-256-GCM, so they cannot be read or altered on the network. The key is kept in memory only.
+* **Every message is numbered.** A message that fails authentication, comes from an unknown sender, or repeats an earlier number is dropped and logged as a warning, and the pipeline keeps running. If numbers are skipped, the pipeline logs how many messages from that source were missed and continues.
+
+**Running without a secret**
+
+`dporch run` refuses to start a pipeline that has sources or targets when no graph secret is set. A pipeline with neither never talks to another pipeline and needs no secret.
+
+To run connected pipelines without a secret, for example on an isolated test network, add `--insecure`:
+```powershell
+dporch run pipeline_a.json pipeline_b.json --insecure
+```
+
+In this mode any device on the network can send data to your pipelines, which is enough to run code on your machine, and can read what they send. Messages are still numbered. `--insecure` applies even when a secret is set, and a pipeline running with a secret never connects to one running with `--insecure`: every pipeline in a graph must use the same mode.
+
+> [!IMPORTANT]
+> The message format changed with this feature. Every pipeline in a graph must run the same version of DPorch.
 
 # Additional Documentation
 

@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using DPorch.Logging;
+using DPorch.Runtime.Networking.Security;
 
 namespace DPorch.Runtime.Networking;
 
@@ -16,9 +17,19 @@ namespace DPorch.Runtime.Networking;
 ///         and connects to each target's TCP listener to request an acknowledgement message containing the target's
 ///         unique connection URI. In exchange the finder will provide this pipeline's name and Guid to the beacon(s).
 ///     </para>
+///     <para>
+///         The exchange with a beacon is the <see cref="DiscoveryHandshake" />. A beacon that fails it, such as
+///         one that does not hold the same graph secret, is logged and skipped while the finder keeps listening
+///         for a genuine beacon with that name.
+///     </para>
 /// </remarks>
-/// <param name="ackReqMsg">
-///     Message sent beacons when requesting their acknowledgement. This contains the finder's pipeline name and Guid.
+/// <param name="request">
+///     What is sent to each beacon when requesting its acknowledgement: this pipeline's name and Guid and, with a
+///     graph secret, its session key.
+/// </param>
+/// <param name="graphSecret">
+///     The shared graph secret beacons must prove they hold, or <c> null </c> to accept unauthenticated beacons
+///     that also run without one.
 /// </param>
 /// <param name="targNames">
 ///     Names of target beacons to discover on the network. These would be the name of the target pipelines themselves.
@@ -29,10 +40,17 @@ namespace DPorch.Runtime.Networking;
 /// <param name="log">
 ///     Logger for providing finder status updates.
 /// </param>
-public class UdpFinder(byte[] ackReqMsg, string[] targNames, int discoveryPort, ILogger log, CancellationToken stepCancelTkn) : IDisposable
+public class UdpFinder(
+    HandshakeRequest request,
+    byte[]? graphSecret,
+    string[] targNames,
+    int discoveryPort,
+    ILogger log,
+    CancellationToken stepCancelTkn) : IDisposable
 {
-    const int AcknowledgementBufferSize = 1024;
     const int TimeoutMinutes = 10;
+    const int ConnectTimeoutSeconds = 5;
+    const int FailedBeaconRetryDelaySeconds = 2;
     
     readonly List<string> _ackMsgs = [];
     
@@ -104,38 +122,95 @@ public class UdpFinder(byte[] ackReqMsg, string[] targNames, int discoveryPort, 
 
     async Task DiscoverTarget(string targName)
     {
+        // Beacons that failed the handshake, mapped to the earliest time they may be tried again
+        var retryTimes = new Dictionary<IPEndPoint, DateTime>();
+
         while (!stepCancelTkn.IsCancellationRequested)
         {
             var result = await _udpClient.ReceiveAsync(stepCancelTkn);
 
-            // Expecting JSON containing name of beacon & port of its TCPListener (serialized BeaconInfo)
-            var rawUdpMsg = Encoding.UTF8.GetString(result.Buffer);
-            var deserializedMsg = JsonSerializer.Deserialize<BeaconInfo>(rawUdpMsg);
-
-            if (deserializedMsg.Name != targName)
+            // Anything can arrive on the discovery port, so packets that are not beacons are ignored
+            if (!TryReadBeaconInfo(result.Buffer, out var beaconInfo) || beaconInfo.Name != targName)
                 continue;
 
-            await RequestAcknowledgement(result.RemoteEndPoint.Address, deserializedMsg.ListenerPort);
+            var beaconEp = new IPEndPoint(result.RemoteEndPoint.Address, beaconInfo.ListenerPort);
+            var isFirstAttempt = !retryTimes.TryGetValue(beaconEp, out var retryTime);
 
-            return;
+            // A beacon broadcasts several times a second, so a failing one is not retried on every broadcast
+            if (!isFirstAttempt && DateTime.UtcNow < retryTime)
+                continue;
+
+            if (await TryRequestAcknowledgement(beaconEp, targName, isFirstAttempt))
+                return;
+
+            retryTimes[beaconEp] = DateTime.UtcNow.AddSeconds(FailedBeaconRetryDelaySeconds);
         }
     }
 
-    async Task RequestAcknowledgement(IPAddress beaconAddr, int listenerPort)
+    static bool TryReadBeaconInfo(byte[] udpMsg, out BeaconInfo beaconInfo)
     {
-        using var msgSenderClient = new TcpClient();
-        await msgSenderClient.ConnectAsync(beaconAddr, listenerPort, stepCancelTkn);
+        beaconInfo = default;
 
-        using var stream = msgSenderClient.GetStream();
+        try
+        {
+            // Expecting JSON containing name of beacon & port of its TCPListener (serialized BeaconInfo)
+            beaconInfo = JsonSerializer.Deserialize<BeaconInfo>(udpMsg);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
 
-        // Send listener the name of this pipeline
-        await stream.WriteAsync(ackReqMsg, 0, ackReqMsg.Length);
-
-        var buffer = new byte[AcknowledgementBufferSize];
-        var bytesRead = await stream.ReadAsync(buffer, stepCancelTkn);
-        _ackMsgs.Add(Encoding.UTF8.GetString(buffer, 0, bytesRead));
+        return beaconInfo.Name != null &&
+               beaconInfo.ListenerPort is > IPEndPoint.MinPort and <= IPEndPoint.MaxPort;
     }
-    
+
+    async Task<bool> TryRequestAcknowledgement(IPEndPoint beaconEp, string targName, bool isFirstAttempt)
+    {
+        string failureReason;
+
+        try
+        {
+            using var msgSenderClient = new TcpClient();
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(stepCancelTkn);
+
+            connectCts.CancelAfter(TimeSpan.FromSeconds(ConnectTimeoutSeconds));
+            await msgSenderClient.ConnectAsync(beaconEp, connectCts.Token);
+
+            await using var stream = msgSenderClient.GetStream();
+
+            // Proves this pipeline may send to the target and that the answer really comes from the target
+            var ackMsg = await DiscoveryHandshake.InitiateAsync(stream, request, targName, graphSecret,
+                stepCancelTkn);
+
+            _ackMsgs.Add(Encoding.UTF8.GetString(ackMsg));
+
+            return true;
+        }
+        catch (HandshakeException ex)
+        {
+            failureReason = ex.Message;
+        }
+        catch (SocketException ex)
+        {
+            failureReason = $"could not connect ({ex.Message})";
+        }
+        catch (OperationCanceledException) when (!stepCancelTkn.IsCancellationRequested)
+        {
+            failureReason = "could not connect in time";
+        }
+
+        // Anyone on the network can broadcast a beacon with this name, so keep looking for the genuine one
+        if (isFirstAttempt)
+            log.Warn("Handshake with a beacon named {Name} at {Endpoint} failed: {Reason}. Still searching",
+                targName, beaconEp, failureReason);
+        else
+            log.Debug("Handshake with a beacon named {Name} at {Endpoint} failed again: {Reason}", targName,
+                beaconEp, failureReason);
+
+        return false;
+    }
+
     public void Dispose()
     {
         if (_isDisposed)

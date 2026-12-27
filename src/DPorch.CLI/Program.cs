@@ -41,7 +41,8 @@ static class Program
                 .WithDescription(CommandsInfo.PrefsCommandDescription).WithExample(CommandsInfo.PrefsCommandExample1)
                 .WithExample(CommandsInfo.PrefsCommandExample2).WithExample(CommandsInfo.PrefsCommandExample3)
                 .WithExample(CommandsInfo.PrefsCommandExample4).WithExample(CommandsInfo.PrefsCommandExample5)
-                .WithExample(CommandsInfo.PrefsCommandExample6);
+                .WithExample(CommandsInfo.PrefsCommandExample6).WithExample(CommandsInfo.PrefsCommandExample7)
+                .WithExample(CommandsInfo.PrefsCommandExample8);
         });
 
         return app.Run(args);

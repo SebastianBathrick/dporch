@@ -17,6 +17,7 @@ partial record UserPreferences
     public const string DiscoveryPortName = "Discovery Port";
     public const string InputNetInterfaceName = "Input Network Interface";
     public const string OutputNetInterfacesName = "Output Network Interfaces";
+    public const string GraphSecretName = "Graph Secret";
 
     const string PythonDllPathDescription =
         "Path to the Python DLL that enables the execution engine to run Python scripts.";
@@ -28,6 +29,9 @@ partial record UserPreferences
 
     const string OutputNetInterfacesDescription =
         "Names of the network interfaces pipelines can send output to on this machine.";
+
+    const string GraphSecretDescription =
+        "Secret shared by every machine in a pipeline graph. Used to authenticate pipelines and encrypt messages.";
 
     const string PythonDllPathRequiredError = "A Python DLL path is required";
     const string InputNetInterfaceRequiredError = "A network interface is required";
