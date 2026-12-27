@@ -22,6 +22,7 @@ public sealed class RunCommand : Command<RunCommandSettings>
     const int SuccessExitCode = 0;
     const int ExitTimeoutSeconds = 10;
     const string RunCommandName = "run";
+    const string LogLevelFlag = "--log-level";
     const string FallbackMainModuleFileName = "dporch";
 
     #endregion
@@ -30,7 +31,7 @@ public sealed class RunCommand : Command<RunCommandSettings>
 
     public override int Execute(CommandContext context, RunCommandSettings settings)
     {
-        if (settings.ConfigFilePaths.Length > 1 && !StartAdditionalPipelineProcesses(settings.ConfigFilePaths))
+        if (settings.ConfigFilePaths.Length > 1 && !StartAdditionalPipelineProcesses(settings))
             return ErrorExitCode;
 
         return ExecuteAsync(settings).GetAwaiter().GetResult();
@@ -131,9 +132,17 @@ public sealed class RunCommand : Command<RunCommandSettings>
         if (settings.IsLogLevelAssignment())
             ILogger.DefaultMinimumLogLevel = settings.MinimumLogLevelEnum;
 
+        // A pipeline that talks to other pipelines only runs unprotected if the user explicitly asked for it
+        if (!RunSecurity.TryResolveGraphSecret(config, prefs, settings.Insecure, out var graphSecret,
+                out var securityError))
+        {
+            AnsiConsole.MarkupLine("[red]Error:[/] {0}", Markup.Escape(securityError));
+            return null;
+        }
+
         var configDir = Path.GetDirectoryName(Path.GetFullPath(configPath)) ?? Directory.GetCurrentDirectory();
 
-        return await BuildPipeline(config, prefs, configDir);
+        return await BuildPipeline(config, prefs, configDir, graphSecret);
     }
 
     static UserPreferences? LoadUserPreferences()
@@ -176,9 +185,12 @@ public sealed class RunCommand : Command<RunCommandSettings>
         }
     }
     
-    static async Task<IPipeline> BuildPipeline(PipelineConfig config, UserPreferences prefs, string configDir)
+    static async Task<IPipeline> BuildPipeline(PipelineConfig config,
+        UserPreferences prefs,
+        string configDir,
+        byte[]? graphSecret)
     {
-        var sp = RuntimeServices.GetServiceProvider();
+        var sp = RuntimeServices.GetServiceProvider(graphSecret);
         
         // TODO: Handle this dependency better - consider dependency injection
         PythonGil.Initialize(prefs.PythonDllPath, configDir, sp.GetRequiredService<ILogger>());
@@ -240,7 +252,7 @@ public sealed class RunCommand : Command<RunCommandSettings>
 
     #region Multi-Process Management
 
-    bool StartAdditionalPipelineProcesses(string[] configPaths)
+    bool StartAdditionalPipelineProcesses(RunCommandSettings settings)
     {
         AnsiConsole.MarkupLine("[blue]Info:[/] Starting additional pipeline processes...");
 
@@ -249,9 +261,9 @@ public sealed class RunCommand : Command<RunCommandSettings>
         try
         {
             // Skip the first config - it will be executed by the current process
-            foreach (var configPath in configPaths.Skip(1))
+            foreach (var configPath in settings.ConfigFilePaths.Skip(1))
             {
-                var process = LaunchPipelineProcess(configPath);
+                var process = LaunchPipelineProcess(configPath, settings);
                 startedProcs.Add(process);
             }
 
@@ -273,10 +285,10 @@ public sealed class RunCommand : Command<RunCommandSettings>
         }
     }
 
-    static Process LaunchPipelineProcess(string configPath)
+    static Process LaunchPipelineProcess(string configPath, RunCommandSettings settings)
     {
         var exePath = Process.GetCurrentProcess().MainModule?.FileName ?? FallbackMainModuleFileName;
-        var args = BuildProcessArguments(RunCommandName, configPath);
+        var args = BuildProcessArguments(GetChildProcessArguments(configPath, settings));
 
         var proc = Process.Start(exePath, args);
 
@@ -284,6 +296,29 @@ public sealed class RunCommand : Command<RunCommandSettings>
             throw new InvalidOperationException($"Failed to start process for configuration: {configPath}");
 
         return proc;
+    }
+
+    /// <summary>
+    ///     Builds the arguments for a process that runs one more pipeline with the same options as this one.
+    /// </summary>
+    /// <remarks>
+    ///     Every option that changes how a pipeline runs must be passed on. Otherwise the pipelines started from
+    ///     one command would behave differently from each other, e.g. only the first would honor --insecure.
+    /// </remarks>
+    internal static string[] GetChildProcessArguments(string configPath, RunCommandSettings settings)
+    {
+        var arguments = new List<string> { RunCommandName, configPath };
+
+        if (settings.Insecure)
+            arguments.Add(CommandsInfo.RunInsecureOption);
+
+        if (!string.IsNullOrWhiteSpace(settings.MinimumLogLevel))
+        {
+            arguments.Add(LogLevelFlag);
+            arguments.Add(settings.MinimumLogLevel);
+        }
+
+        return arguments.ToArray();
     }
 
     static string BuildProcessArguments(params string[] arguments)

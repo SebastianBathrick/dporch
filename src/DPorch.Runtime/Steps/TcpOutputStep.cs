@@ -1,7 +1,8 @@
-﻿using System.Text.Json;
+﻿using System.Security.Cryptography;
 using System.Threading.Channels;
 using DPorch.Logging;
 using DPorch.Runtime.Networking;
+using DPorch.Runtime.Networking.Security;
 using DPorch.Steps;
 using NetMQ;
 using NetMQ.Sockets;
@@ -11,9 +12,19 @@ namespace DPorch.Runtime.Steps;
 /// <summary>
 ///     Sends serialized data to target pipelines over TCP using NetMQ PushSocket and UDP discovery.
 /// </summary>
-public class TcpOutputStep(string pipelineName, string[] outTargPipes, int discoveryPort, ILogger log) : IOutputStep
+/// <remarks>
+///     Every message is numbered. When <paramref name="graphSecret" /> is provided, targets must prove they hold
+///     the same secret during discovery, and every message is encrypted with a key generated for this run only.
+/// </remarks>
+public class TcpOutputStep(
+    string pipelineName,
+    string[] outTargPipes,
+    int discoveryPort,
+    ILogger log,
+    byte[]? graphSecret = null) : IOutputStep
 {
     const int JoinTimeoutSeconds = 10;
+    const int SessionKeySizeInBytes = 32;
 
     readonly CancellationTokenSource _cts = new();
     readonly Channel<byte[]> _sendQueue = GetQueueInitializer();
@@ -31,17 +42,39 @@ public class TcpOutputStep(string pipelineName, string[] outTargPipes, int disco
         
         // Uses Guid as network identity to avoid pipeline name collisions in a TcpInputModule instance
         var guid = Guid.NewGuid();
-        var ackReq = new InputSourcePipelineInfo(pipelineName, guid);
-        var ackReqBytes = JsonSerializer.SerializeToUtf8Bytes(ackReq);
-        var finder = new UdpFinder(ackReqBytes, outTargPipes, discoveryPort, log, StepCancellationToken.Value);
 
-        // A list will be generated containing all target pipeline UCRI
-        var targUriList = finder.DiscoverAsync().GetAwaiter().GetResult();
+        // Like the Guid, the key only lives for this run, so a restarted pipeline never reuses a message counter
+        // under an old key. It is handed to each target inside the authenticated, encrypted handshake
+        var sessionKey = graphSecret == null ? null : RandomNumberGenerator.GetBytes(SessionKeySizeInBytes);
+        var ackReq = new HandshakeRequest(new InputSourcePipelineInfo(pipelineName, guid), sessionKey);
+        var finder = new UdpFinder(ackReq, graphSecret, outTargPipes, discoveryPort, log,
+            StepCancellationToken.Value);
 
-        if (targUriList.Count != outTargPipes.Length)
+        if (graphSecret == null)
+            log.Warn("{Name} is sending without a graph secret: its messages are not encrypted or authenticated",
+                pipelineName);
+
+        IReadOnlyList<string> targUriList;
+        OutboundMessageProtector protector;
+
+        try
         {
-            log.Error("Failed to connect to {Count} pipelines", outTargPipes.Length);
-            throw new InvalidOperationException("TCP output module failed to discover all target pipelines");
+            // A list will be generated containing all target pipeline UCRI
+            targUriList = finder.DiscoverAsync().GetAwaiter().GetResult();
+
+            if (targUriList.Count != outTargPipes.Length)
+            {
+                log.Error("Failed to connect to {Count} pipelines", outTargPipes.Length);
+                throw new InvalidOperationException("TCP output module failed to discover all target pipelines");
+            }
+
+            protector = new OutboundMessageProtector(guid, MessageCipherFactory.Create(sessionKey));
+        }
+        finally
+        {
+            // The cipher keeps its own copy of the key
+            if (sessionKey != null)
+                CryptographicOperations.ZeroMemory(sessionKey);
         }
 
         var sock = new PushSocket();
@@ -53,7 +86,7 @@ public class TcpOutputStep(string pipelineName, string[] outTargPipes, int disco
         }
 
         _senderThread = new Thread(() =>
-            SendInBackground(guid.ToByteArray(), targUriList, sock).GetAwaiter().GetResult());
+            SendInBackground(guid.ToByteArray(), targUriList, sock, protector).GetAwaiter().GetResult());
 
         _senderThread.IsBackground = true;
         _senderThread.Start();
@@ -86,7 +119,10 @@ public class TcpOutputStep(string pipelineName, string[] outTargPipes, int disco
         _senderThread = null;
     }
 
-    async Task SendInBackground(byte[] guidBuffer, IReadOnlyList<string> targUriList, PushSocket sock)
+    async Task SendInBackground(byte[] guidBuffer,
+        IReadOnlyList<string> targUriList,
+        PushSocket sock,
+        OutboundMessageProtector protector)
     {
         try
         {
@@ -98,12 +134,17 @@ public class TcpOutputStep(string pipelineName, string[] outTargPipes, int disco
             // Wait for new serialized output data, pair data with Guid, and send to all target pipelines     
             while (await _sendQueue.Reader.WaitToReadAsync(StepCancellationToken.Value))
             while (_sendQueue.Reader.TryRead(out var outputData))
+            {
+                // Numbered and sealed once: every target gets the same counter and the same bytes
+                var dataFrame = protector.Protect(outputData);
+
                 for (var i = 0; i < targUriList.Count; i++)
                 {
-                    // Message -> Guid (Frame 0), Output Data (Frame 1)
+                    // Message -> Guid (Frame 0), Version + Counter + Output Data (Frame 1)
                     sock.SendMoreFrame(guidBuffer);
-                    sock.SendFrame(outputData);
+                    sock.SendFrame(dataFrame);
                 }
+            }
         }
         catch (TaskCanceledException)
         {
@@ -124,6 +165,7 @@ public class TcpOutputStep(string pipelineName, string[] outTargPipes, int disco
                 sock.Disconnect(uri);
             sock.Close();
             sock.Dispose();
+            protector.Dispose();
             log.Debug("TCP output module thread stopped");
         }
     }

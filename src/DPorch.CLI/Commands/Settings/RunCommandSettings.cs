@@ -29,6 +29,10 @@ public sealed class RunCommandSettings : CommandSettings
     [CommandOption(CommandsInfo.RunLogLevelOption)]
     public string? MinimumLogLevel { get; init; }
 
+    [Description(CommandsInfo.RunInsecureDescription)]
+    [CommandOption(CommandsInfo.RunInsecureOption)]
+    public bool Insecure { get; init; }
+
     [Description(CommandsInfo.RunConfigsDescription)]
     [CommandArgument(0, CommandsInfo.RunConfigsArgument)]
     public string[] ConfigFilePaths { get; init; } = Array.Empty<string>();

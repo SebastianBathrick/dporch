@@ -1,173 +1,25 @@
 # DPorch
-![C#](https://img.shields.io/badge/C%23-language-239120)
-![.NET 9](https://img.shields.io/badge/.NET-9.0-512BD4)
-![Python 3.7+](https://img.shields.io/badge/Python-3.7%2B-3776AB)
-![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+DPorch is a distributed pipeline orchestration framework written in C# for building configurable, TCP-connected data-processing pipelines using simple JSON configs and user-generated Python scripts.
 
-**DPorch** is a Python runtime environment for executing & connecting distributed, decentralized data engineering pipelines used in directed graph workflows. Built with Python (via Python.NET) and C#, targeting .NET 9.0.
+* **Pipeline Execution** - Each pipeline is a network node that independently runs user-generated Python code in its own continuous iteration loop, processing data as it arrives and immediately beginning the next iteration after sending results.
+* **Script Chaining** - Each pipeline is defined by a JSON config containing an ordered list of Python scripts that execute sequentially in each iteration. Each script defines a step() function that receives the previous script’s output as input, with the final script’s return value sent to connected target pipelines.
+* **Pipeline Communication** - Pipelines discover each other on the local network using names defined in their configs and establish TCP connections. Data is automatically serialized, transmitted, and deserialized, then provided to the target pipelines' first scripts as input. When a pipeline receives data from source(s), values are provided as a dictionary with keys matching source pipeline name(s) (e.g., input["rand_num"], input["adder"]).
+* **Secured Links** - Pipelines only connect to pipelines that hold the same graph secret, and every message between them is encrypted, authenticated, and numbered so that forged, replayed, and missed messages are detected.
 
-## Highlights
-Its primary features are as follows:
+### Technologies
 
-* **Directed Graph Workflows**: Distributed JSON configurable pipelines that form DAGs or DCGs.
-* **Python Scripting**: Defines pipeline data-processing logic with modular, chained Python scripts 
-* **TCP Messaging**: Transmits pipeline output to other workers on a shared network as their pipeline input.
-* **Serialization**: Serializes pipeline input & deserializes output using pickle (planned alternative formats).
-* **Service Discovery**: Resolves TCP IPs & ports through UDP service discovery.
-* **Task Scheduling**: Queues input data for processing using a FIFO scheduling policy.
+- **.NET 9.0** (C#)
+- **Python 3.7+** (via PythonNet)
+- **NetMQ**, TCP/UDP (System.Net.Sockets)
+- **JSON** configuration (System.Text.Json)
+- **pickle** module
+- **AES-256-GCM**, ECDH & HKDF (System.Security.Cryptography)
 
-## Prerequisites
-
-- [.NET 9.0 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)
-- [Python 3.7+](https://www.python.org/downloads/) - Required for pipeline scripting via [pythonnet](https://pythonnet.github.io/)
-  - Your Python DLL path (e.g. `C:\Users\Name\AppData\Local\Programs\Python\Python311\python311.dll`)
-
-## Quick Start Guide
-
-1. **Clone and Build**: Clone the repository and navigate to its `root directory`:
-    ```powershell
-    git clone https://github.com/SebastianBathrick/DPorch
-    cd DPorch
-    ```
-
-    Restore dependencies and build `DPorch.sln` using `dotnet`:
-    ```powershell
-    dotnet restore
-    dotnet build
-    ```
-
-2. **Start Setup Wizard**: Navigate to `src\DPorch.CLI\` (console application project):
-    ```powershell
-    cd .\src\DPorch.CLI\
-    ```
-
-    Run `DPorch.CLI.csproj` using dotnet:
-    ```powershell
-    dotnet run
-    ```
-
-    You'll see the following output:
-    ```
-    Initialized: Created new preferences file at C:\Users\Sebastian\AppData\Roaming\DPorch\settings.json
-
-    Required preferences have not been assigned values
-    You can assign them now using prompts or later using the pref command with the appropriate options
-
-    Would you like to set required preferences now? [y/n] (y):
-    ```
-
-    Press `y` and `ENTER` to continue.
-
-3. **Configure User Preferences**: **Python 3.7+ DLL**: Enter file path (typically in same directory as `python.exe`):
-    ```
-    Please enter Python v3.7+ DLL path: C:\<Python Directory>\python311.dll
-    ```
-
-    **Input Network Interface**: Select the interface where pipelines will **send UDP** messages and **receive TCP** messages. Use `ARROW KEYS` to navigate and `SPACEBAR` to select. Press `ENTER` when done:
-    ```
-    Select input network interface:
-    > Wi-Fi
-    Loopback Pseudo-Interface 1
-    Local Area Connection* 9
-    ...
-    ```
-
-    **Output Network Interfaces**: Select one or more interfaces where pipelines will **listen for UDP** messages and **send TCP** messages. 
-    ```
-    Select output network interfaces:
-    > [X] Wi-Fi
-    [ ] Loopback Pseudo-Interface 1
-    [ ] Local Area Connection* 9
-    ...
-    ```
-
-    **Service Discovery Port**: Enter the UDP port all pipelines will <u>send and listen for UDP messages</u> during service/pipeline discovery (default: `5557`):
-    ```
-    Please enter service discovery port (1-65535) (5557): 5557
-    Saved: Discovery port: 5557
-    Preferences file setup complete!
-    ```
-    The application will now exit and now all commands are available to use.
-
-> [!NOTE]
-> Use `prefs --help` to change preferences, locate preferences file, or run the setup wizard again.
-
-4. **Create Your First DAG**: The same steps can be followed using one or two terminal windows on the **same machine**.
-    
-    #### **Machine 1**: Create Pipeline A
-    Create a working directory:
-    ```powershell
-    mkdir tutorial
-    cd tutorial
-    ```
-    Create Pipeline A that will send data *(you can also manually create the JSON file without the `init` command)*. You can set values in the JSON file or use `init` flags (run `dporch init --help` for more flag info).
-    ```powershell
-    dporch init -n pipeline_a -i 0 -o pipeline_b -s generate_number.py
-    ```
-
-    Create and edit `generate_number.py`:
-    ```python
-    import time
-    counter = 0
-
-    def step():
-        global counter
-        counter += 1
-        time.sleep(1)
-        print(f"Sending: {counter}")
-        return counter
-    ```
-
-    #### **Machine 2**: Create Pipeline B
-   Create a working directory:
-    ```powershell
-    mkdir tutorial
-    cd tutorial
-    ```
-   Create Pipeline B that will receive data. You can set values in the JSON file or use `init` flags (run `dporch init --help` for more flag info).
-    ```powershell
-    dporch init -n pipeline_b -i 1 -s print_number.py
-    ```
-
-    Create and edit `print_number.py`:
-    ```python
-    def step(input_data):
-        number = input_data["pipeline_a"]
-        print(f"Received: {number}")
-    ```
-6. **Execute Pipelines**
-
-    On **Machine 1**, run Pipeline A:
-    ```powershell
-    dporch run pipeline_a.json
-    ```
-
-    On **Machine 2**, run Pipeline B:
-    ```powershell
-    dporch run pipeline_b.json
-    ```
-
-    If using a **single machine** you can run them in the same terminal by passing both `.json` files to the `run` command:
-    ```powershell
-    dporch run pipeline_a.json pipeline_b.json
-    ```
-
-    You should now see Pipeline A sending numbers and Pipeline B receiving them. Press `CTRL+C` to stop either pipeline.
-> [!TIP] 
-> For more complex pipeline topologies and advanced features, start with [One Source to Multiple Targets](#one-source-to-multiple-targets) and continue reading the sections below.
-
-# Documentation
 ## Table of Contents
-<details>
-<summary>Click to expand</summary>
-
 - [Prerequisites](#prerequisites)
-- [NuGet Packages](#nuget-packages)
-- [Architecture](#architecture)
-- [Runtime Behavior](#runtime-behavior)
+- [Quick Start Guide](#quick-start-guide)
 - [Command Line Interface](#command-line-interface)
 - [Pipeline Configurations](#pipeline-configurations)
-  - [Pipeline Properties](#pipeline-properties)
 - [Python Scripting](#python-scripting)
   - [Step Function](#step-function)
   - [End Function](#end-function)
@@ -176,74 +28,212 @@ Its primary features are as follows:
   - [One Source to Multiple Targets](#one-source-to-multiple-targets)
   - [Multiple Sources to One Target](#multiple-sources-to-one-target)
   - [Diamond Pipeline Topology Example](#diamond-pipeline-topology-example)
+  - [Graph Secret and Message Security](#graph-secret-and-message-security)
 
-</details>
+# Prerequisites
 
-## NuGet Packages
+- **.NET 10 SDK or later** - [Download here](https://dotnet.microsoft.com/download/dotnet/10.0)
+  - Required to build. The projects target .NET 9.0 but are written in C# 14, which the .NET 9 SDK cannot compile
+  - Verify installation: `dotnet --version`
 
-<details>
-<summary><b>DPorch.CLI</b></summary>
+- **.NET 9.0 Runtime** - [Download here](https://dotnet.microsoft.com/download/dotnet/9.0)
+  - Required to run `dporch` and the tests
+  - Verify installation: `dotnet --list-runtimes`
+  
+- **Python 3.7 or later** - [Download here](https://www.python.org/downloads/)
+  - Verify installation: `python --version`
+  - **Important**: Note the location of your Python DLL file (e.g., `python311.dll`) - you'll need this during setup
+# Quick Start Guide
 
-- [Microsoft.Extensions.DependencyInjection](https://www.nuget.org/packages/Microsoft.Extensions.DependencyInjection) v10.0.0
-- [Spectre.Console](https://www.nuget.org/packages/Spectre.Console) v0.50.0
-- [Spectre.Console.Cli](https://www.nuget.org/packages/Spectre.Console.Cli) v0.50.0
-
-</details>
-
-<details>
-<summary><b>DPorch.Runtime</b></summary>
-
-- [Microsoft.Extensions.DependencyInjection.Abstractions](https://www.nuget.org/packages/Microsoft.Extensions.DependencyInjection.Abstractions) v10.0.0
-- [Microsoft.Extensions.DependencyInjection](https://www.nuget.org/packages/Microsoft.Extensions.DependencyInjection) v10.0.0
-- [NetMQ](https://www.nuget.org/packages/NetMQ) v4.0.2.2
-- [Python.Runtime](https://www.nuget.org/packages/Python.Runtime) v2.7.9
-- [pythonnet](https://www.nuget.org/packages/pythonnet) v3.0.5
-
-</details>
-
-<details>
-<summary><b>DPorch.Core.Tests</b></summary>
-
-- [coverlet.collector](https://www.nuget.org/packages/coverlet.collector) v6.0.4
-- [Microsoft.NET.Test.Sdk](https://www.nuget.org/packages/Microsoft.NET.Test.Sdk) v17.14.1
-- [xunit](https://www.nuget.org/packages/xunit) v2.9.3
-- [xunit.runner.visualstudio](https://www.nuget.org/packages/xunit.runner.visualstudio) v3.1.4
-
-</details>
-
-<details>
-<summary><b>DPorch.Runtime.Tests</b></summary>
-
-- [coverlet.collector](https://www.nuget.org/packages/coverlet.collector) v6.0.4
-- [Microsoft.NET.Test.Sdk](https://www.nuget.org/packages/Microsoft.NET.Test.Sdk) v17.14.1
-- [xunit](https://www.nuget.org/packages/xunit) v2.9.3
-- [xunit.runner.visualstudio](https://www.nuget.org/packages/xunit.runner.visualstudio) v3.1.4
-
-</details>
-
-## Architecture
-
-For detailed technical documentation, including threading model, design patterns, and implementation details, see [ARCHITECTURE.md](/docs/ARCHITECTURE.md).
-
-## Runtime Behavior
-When starting the runtime environment, the following steps occur:
-1. Reads a JSON config file that defines a pipeline: the name, number of  input sources (pipelines), script execution order, whether to wait for all input, & the names of output targets (pipelines).
-2. Pipelines broadcast their presence via UDP on a designated port (selected during one-time setup)
-3. Those that share data exchange h&shakes & connect their TCP push/pull sockets.
-4. Each script’s top-level runs, & a dedicated module/scope is created for each (global variables).
-5. Received messages are queued on a dedicated thread for processing (FIFO). Pipelines can wait until receiving data from each pipeline, or use None for any missing data (select in JSON config).
-6. Each message is deserialized & passed to the first script’s “step” event function for processing.
-7. A script’s event return value is passed as an argument to the next script’s step event.
-8. The last script in the execution order returns a value that is serialized & queued for relaying.
-9. Messages containing output data & GUID (unique sender ID) frames are relayed on a separate thread to all targets.
-10. A pipeline continues to receive input, process it, & then send its output until the environment closes.
-
-## Command Line Interface
-To see a list of available commands, run the following:
+## 1. Clone and Build
+Clone the repository and navigate to its root directory:
 ```powershell
-PS C:\ dporch --help
+git clone https://github.com/SebastianBathrick/DPorch
+cd DPorch
 ```
-The following output will be displayed:
+
+Restore dependencies and build the solution:
+```powershell
+dotnet restore
+dotnet build
+```
+
+## 2. Run First-Time Setup
+Navigate to the CLI directory:
+```powershell
+cd .\src\DPorch.CLI\
+```
+
+Start DPorch to begin the setup wizard:
+```powershell
+dotnet run
+```
+
+You'll see:
+```
+Initialized: Created new preferences file at C:\Users\Sebastian\AppData\Roaming\DPorch\settings.json
+
+Required preferences have not been assigned values
+You can assign them now using prompts or later using the pref command with the appropriate options
+
+Would you like to set required preferences now? [y/n] (y):
+```
+
+Press `y` and `ENTER` to continue.
+
+## 3. Configure Settings
+
+**Python DLL Path**  
+Enter the path to your Python 3.7+ DLL:
+```
+Please enter Python v3.7+ DLL path: C:\Users\Name\AppData\Local\Programs\Python\Python311\python311.dll
+```
+
+**Input Network Interface**  
+Select the interface where pipelines will listen for incoming TCP connections. It must have a non-loopback IPv4 address, so the loopback interface cannot be used. Use arrow keys to navigate, then press `ENTER`:
+```
+Select input network interface:
+> Wi-Fi
+  Loopback Pseudo-Interface 1
+  Local Area Connection* 9
+  ...
+```
+
+**Output Network Interfaces**  
+Select one or more interfaces where pipelines will broadcast UDP discovery messages so other pipelines can find them. Use arrow keys to navigate and `SPACEBAR` to select. Press `ENTER` when done:
+```
+Select output network interfaces:
+> [X] Wi-Fi
+  [ ] Loopback Pseudo-Interface 1
+  [ ] Local Area Connection* 9
+  ...
+```
+
+**Service Discovery Port**  
+Enter the UDP port for pipeline discovery (default: 5557):
+```
+Please enter service discovery port (1-65535) (5557): 5557
+Saved: Discovery port: 5557
+Preferences file setup complete!
+```
+
+> [!NOTE]
+> The remaining steps call the built executable `dporch`, which `dotnet build` places in `src\DPorch.CLI\bin\Debug\net9.0\`. Add that directory to your `PATH`, or replace `dporch` with `dotnet run --project <path to repository>\src\DPorch.CLI --`.
+
+## 4. Set the Graph Secret
+
+Pipelines only connect to pipelines that hold the same **graph secret**, and they use it to encrypt everything they send each other. Every machine that runs part of the same pipeline graph needs the same secret.
+
+On **one** machine, generate a secret:
+```powershell
+dporch prefs -g
+```
+
+The secret is saved in that machine's preferences and displayed once:
+```
+Saved: Graph secret
+Enter this value on every other machine in the graph using prefs -s. Anyone who has it can join the graph, so share it privately:
+
+<44-character secret>
+```
+
+On **every other** machine, enter that value:
+```powershell
+dporch prefs -s
+```
+```
+Paste the graph secret: ********************************************
+Saved: Graph secret
+```
+
+If all of your pipelines run on one machine, generating the secret is all you need to do.
+
+> [!NOTE]
+> `dporch run` refuses to start a pipeline that has sources or targets until a graph secret is set. See [Graph Secret and Message Security](#graph-secret-and-message-security) for details and for how to run without one.
+
+## 5. Create Your First Pipelines
+
+This section shows you how to create two pipelines that communicate across machines.
+
+### Machine 1: Create Pipeline A
+
+Create a working directory:
+```powershell
+mkdir tutorial
+cd tutorial
+```
+
+Create Pipeline A that will send data:
+```powershell
+dporch init -n pipeline_a -i 0 -o pipeline_b -s generate_number.py
+```
+
+The flags specify:
+- `-n pipeline_a` - Names the pipeline
+- `-i 0` - No input sources (it generates data)
+- `-o pipeline_b` - Sends output to pipeline_b
+- `-s generate_number.py` - Uses this Python script
+
+Create and edit `generate_number.py`:
+```python
+import time
+counter = 0
+
+def step():
+    global counter
+    counter += 1
+    time.sleep(1)
+    print(f"Sending: {counter}")
+    return counter
+```
+
+### Machine 2: Create Pipeline B
+
+On the second machine, create a directory:
+```powershell
+mkdir tutorial
+cd tutorial
+```
+
+Create Pipeline B that will receive data:
+```powershell
+dporch init -n pipeline_b -i 1 -s print_number.py
+```
+
+The flags specify:
+- `-n pipeline_b` - Names the pipeline
+- `-i 1` - Expects data from 1 source pipeline
+- `-s print_number.py` - Uses this Python script
+
+Create and edit `print_number.py`:
+```python
+def step(input_data):
+    number = input_data["pipeline_a"]
+    print(f"Received: {number}")
+```
+
+### Run the Pipelines
+
+On **Machine 1**, run Pipeline A:
+```powershell
+dporch run pipeline_a.json
+```
+
+On **Machine 2**, run Pipeline B:
+```powershell
+dporch run pipeline_b.json
+```
+
+You should see Pipeline A sending numbers and Pipeline B receiving them. Press `CTRL+C` to stop either pipeline.
+
+For more complex pipeline topologies and advanced features, continue reading the sections below.
+
+# Command Line Interface
+DPorch is controlled using an option-based CLI. To run a command, you use DPorch’s executable path and follow it with options. To see a list of available commands, type into the terminal:
+```powershell
+PS C:\> dporch --help
+```
+The following will be displayed:
 ```powershell
 USAGE:
     dporch [OPTIONS] <COMMAND>
@@ -263,20 +253,29 @@ COMMANDS:
     run      Execute a pipeline configuration
     prefs    Manage user preferences. Omit options to view all preferences
 ```
-To see more information about a specific command, run the following:
+To see more information about a specific command type into the terminal:
 ```powershell
-dporch <COMMAND --help
+dporch <COMMAND> --help
 ```
 
-## Pipeline Configurations
+Options related to the [graph secret](#graph-secret-and-message-security):
 
-Pipeline configurations are JSON files that define a pipeline’s properties. To create one, use the `init` command.
+| Command | Description |
+|---|---|
+| `dporch prefs -g` (`--generate-secret`) | Generates a new graph secret, saves it, and displays it once so it can be copied to the other machines. Asks for confirmation before replacing an existing secret. |
+| `dporch prefs -s` (`--secret`) | Prompts for a graph secret generated on another machine. The input is hidden. |
+| `dporch prefs` | Lists all preferences. The graph secret is shown only as `(set)` or `(not set)`. |
+| `dporch run <configs> --insecure` | Runs without a graph secret. Pipelines are not authenticated and their messages are not encrypted. |
+
+# Pipeline Configurations
+
+To create a new pipeline configuration, use the `init` command.
 ```
-PS C:\ dporch init
+PS C:\> dporch init
 Created: C:\Computer\config.json
 ```
 
-The command creates a `.json` file in the current working directory with the following default configuration:
+The command creates a `.json` file in the current working directory that contains the properties necessary to define a pipeline. It will look like this:
 ```json
 {
   "name": "",
@@ -286,29 +285,29 @@ The command creates a `.json` file in the current working directory with the fol
 }
 ```
 
-### Pipeline Properties
+## Pipeline Properties
 
 * **name** (string) - The name of the pipeline. This name is used by other pipelines to reference this pipeline in their `target_pipeline_names` list and appears as a dictionary key when this pipeline sends data to others. This name must be at least three characters long.
 * **scripts** - Python script file paths relative to the configuration file directory to execute sequentially in each iteration. Each script must define a `step()` function. There must be at least one script file path.
 * **source_pipeline_count** - The number of source pipelines this pipeline expects to receive data from. The pipeline will wait for data from all sources before beginning each iteration. This number can be zero or greater.
 * **target_pipeline_names** - Pipeline names to send this pipeline's output data to. The final script's return value will be sent to all targets listed here. There can be zero or more target pipelines.
 
-## Python Scripting
-Python scripts define pipeline behavior at each phase of its lifecycle: startup, iteration, and shutdown.
+# Python Scripting
+Python scripts define pipeline behavior at every phase of its lifecycle: when it starts up, during each iteration, and when it shuts down. Each script has lifecycle hooks similar to React components or Unity MonoBehaviours—code that runs once on startup, code that runs repeatedly, and cleanup code.
 > [!NOTE]
 > [/examples](/examples) contains files for each example shown below.
 
 
-### Step Function
-Each Python script requires a top-level function named `step` with an optional parameter. The following is a minimal valid script:
+## Step Function
+Each Python script requires a top-level function named `step` with an optional parameter. The following is a bare-minimum but valid script:
 ```python
 def step():
     pass
 ```
 
-Each script's top-level statements run once when the pipeline starts, after receiving handshakes from its source pipelines. Scripts execute in the order specified in the JSON configuration. After sending handshakes to its target pipelines, the pipeline begins its iteration loop, calling each script's `step()` function once per iteration in that same order. Each script has its own isolated scope, and top-level global variables maintain state between iterations.
+Each script's top-level statements run once when the pipeline starts (after receiving handshakes from its source pipelines), and scripts execute in the order specified in the JSON configuration. After sending handshakes to its target pipelines, the pipeline begins its iteration loop, executing each script's `step()` function once per iteration in the specified order. Every script has its own isolated scope, and top-level global variables maintain state between iterations.
 
-The following script is the only script in a pipeline:
+Let's pretend the script below is the only script in a given pipeline:
 ```python
 counter = 0
 print(f"Initial counter value {counter}")
@@ -327,7 +326,7 @@ Counter value this iteration: 2
 Counter value this iteration: 3
 ```
 
-A second script is added to the end of the pipeline with the following code:
+Then, let's say we added another script to the end of the pipeline with the following code:
 ```python
 def step(input_data):
     if input_data % 2 == 0:
@@ -336,7 +335,7 @@ def step(input_data):
         print(f"{input_data} is an odd number")
 ```
 
-To pass data to this second script, the first script is modified to return the value of `counter`.
+To work with this second script, we'll modify the first one slightly by having the `step()` function return the value of `counter`.
 ```python
 counter = 0
 print(f"Initial counter value {counter}")
@@ -348,7 +347,7 @@ def step():
     return counter
 ```
 
-With both scripts in the pipeline, executing it produces the following output. The `counter` value from the first script is passed as `input_data` to the second script, which checks whether it is even or odd.
+Now, with the pipeline having both scripts, if we execute it, then it would output the following. Notice how the `counter` value from the first script is passed as `input_data` to the second script, which then checks whether it's even or odd.
 ```
 Initial counter value 0
 Counter value this iteration: 1
@@ -359,9 +358,9 @@ Counter value this iteration: 3
 3 is an odd number
 ```
 
-### End Function
+## End Function
 
-The `end()` function is an optional lifecycle hook called when the pipeline shuts down, such as when the user sends a keyboard interrupt (`CTRL+C`). It takes no parameters and is intended for cleanup operations like releasing resources or closing connections. Like `step()` functions, `end()` functions execute sequentially in the order scripts are defined in the configuration.
+Each script can optionally define an `end` function that is called when the pipeline shuts down, such as when the user sends a keyboard interrupt (`CTRL+C`) in the terminal. The `end()` function takes no parameters and is useful for cleanup operations like releasing resources or closing connections. Like `step()` functions, `end()` functions execute sequentially in the order scripts are defined in the configuration.
 
 The following is a valid script with an `end()` function:
 ```python
@@ -374,7 +373,7 @@ def end():
 
 When a pipeline with this script receives a shutdown signal (`CTRL+C`), it will call the `end()` function before terminating. If a script does not define an `end()` function, DPorch will skip it and move to the next script.
 
-The following example demonstrates resource management using the `end()` function. The script opens a TCP socket connection at startup, uses it during iterations, and closes it during shutdown:
+Here's a practical example that demonstrates resource management using the `end()` function. This script creates a TCP socket connection, uses it during iterations, and properly closes it during cleanup:
 
 **end_close_sock.json**
 ```json
@@ -407,11 +406,11 @@ def end():
     print("Socket closed")
 ```
 
-The top-level socket connection executes once at startup. The `step()` function sends and receives data each iteration, and the `end()` function closes the socket when the pipeline shuts down.
+The script creates a socket connection at the top level, which executes once when the pipeline starts. Each iteration sends a message and receives a response using the `step()` function. When the pipeline shuts down (via `CTRL+C`), the `end()` function is called automatically, ensuring the socket is properly closed before the program terminates.
 
-### Delta Time
+## Delta Time
 
-DPorch provides a managed variable called `delta_time` that tracks the elapsed time (in seconds) since the previous `step()` call for that script. To use it, declare a top-level variable named `delta_time`. DPorch will detect this variable and update it before each `step()` call.
+DPorch provides a special managed variable called `delta_time` that automatically tracks the elapsed time (in seconds) since the previous `step()` function call for that script. To use it, declare a top-level variable named `delta_time` in your script. DPorch will detect this variable and automatically update it before each `step()` function call with the time elapsed since that script's previous `step()` execution.
 
 The following script demonstrates basic usage of `delta_time`:
 ```python
@@ -421,9 +420,9 @@ def step():
     print(f"Time since last step() call: {delta_time} seconds")
 ```
 
-On the first `step()` call, `delta_time` is `0.0`. On subsequent calls, it contains the elapsed time since the previous `step()` execution for that script.
+On the first `step()` call, `delta_time` will be `0.0` because the script hasn't been executed yet. On subsequent calls, it will contain the actual elapsed time since the previous `step()` execution for that script.
 
-The following example uses `delta_time` to count seconds by accumulating elapsed time and printing a message each time a full second passes:
+Here's a practical example that uses `delta_time` to count seconds. The script accumulates elapsed time and prints a message each time a full second passes:
 
 **delta_time_sec.json**
 ```json
@@ -453,13 +452,16 @@ def step():
         print(f"{sec_passed} second(s) have passed")
 ```
 
-The script accumulates `delta_time` each iteration. When the total reaches one second, it increments `sec_passed`, resets the accumulator, and prints the count.
+The script maintains an `elapsed_time` accumulator that adds the `delta_time` from each iteration. When the accumulated time reaches or exceeds one second, it increments the `sec_passed` counter, resets the accumulator, and prints the total seconds elapsed. DPorch automatically updates `delta_time` before each iteration, so the script doesn't need to manually track timing.
 
-## Pipeline Communication
+# Pipeline Communication
 
-Pipelines can send output to zero or more targets and receive input from zero or more sources. The following examples demonstrate common topologies.
+A DPorch pipeline can send output data to zero or more target pipelines and receive input data from zero or more source pipelines, enabling flexible network topologies.
 
-### One Source to Multiple Targets
+> [!NOTE]
+> In [/examples](/examples), the configurations of pipelines without sources also list `..\\iteration_rate_limiter.py` as their first script, which pauses each iteration for one second. It is left out of the listings below for brevity.
+
+## One Source to Multiple Targets
 
 In this example, `pipeline_a` sends its output to both `pipeline_b` and `pipeline_c`.
 
@@ -478,7 +480,7 @@ In this example, `pipeline_a` sends its output to both `pipeline_b` and `pipelin
 }
 ```
 
-`pipeline_a` lists two target pipelines in `target_pipeline_names`, so the final script's return value is sent to both `pipeline_b` and `pipeline_c`. With `source_pipeline_count` set to `0`, it does not wait for incoming data before iterating.
+The configuration for `pipeline_a` specifies two target pipelines in its `target_pipeline_names` array. This means whatever value the final script returns will be sent to both `pipeline_b` and `pipeline_c`. Since `source_pipeline_count` is `0`, this pipeline doesn't wait for any incoming data before starting its iterations.
 
 **make_counter_msg.py**
 ```python
@@ -491,7 +493,7 @@ def step():
     return counter
 ```
 
-The `step()` function increments and returns a counter value each iteration. DPorch sends the return value to all pipelines listed in `target_pipeline_names`.
+The script maintains a `counter` variable that increments with each iteration. The `step()` function returns the current counter value, which DPorch automatically sends to all pipelines listed in `target_pipeline_names`.
 
 **pipeline_b.json**
 ```json
@@ -513,7 +515,7 @@ The `step()` function increments and returns a counter value each iteration. DPo
 }
 ```
 
-Both `pipeline_b` and `pipeline_c` have `source_pipeline_count` set to `1`, so each waits for data from one source before iterating. Neither has target pipelines. Both use the same script, `print_counter_msg.py`.
+Both `pipeline_b` and `pipeline_c` have similar configurations. Each has `source_pipeline_count` set to `1`, meaning they wait to receive data from one source pipeline before beginning each iteration. They have no target pipelines, so they don't send data to anyone else. Both pipelines use the same script file, `print_counter_msg.py`.
 
 **print_counter_msg.py**
 ```python
@@ -522,7 +524,7 @@ def step(input_data):
     print(f"I got a message from pipeline_a: {msg}")
 ```
 
-DPorch delivers input data as a dictionary keyed by source pipeline name. Both `pipeline_b` and `pipeline_c` access the counter value using `input_data["pipeline_a"]`.
+When a pipeline receives data from source pipelines, DPorch bundles the data as a dictionary where the keys are the source pipeline names and the values are the data the keyed pipeline sent. Here, both `pipeline_b` and `pipeline_c` access the incoming counter value using `input_data["pipeline_a"]` because `pipeline_a` is the name of the source.
 
 When these three pipelines run together, they produce the following output:
 
@@ -550,9 +552,9 @@ I got a message from pipeline_a: 3
 (continues...)
 ```
 
-Both `pipeline_b` and `pipeline_c` receive the same data from `pipeline_a` and process it independently.
+Each time `pipeline_a` completes an iteration, it sends its return value to both target pipelines simultaneously. Both `pipeline_b` and `pipeline_c` receive the same data and process it independently in their own iteration loops.
 
-### Multiple Sources to One Target
+## Multiple Sources to One Target
 
 In this example, both `pipeline_x` and `pipeline_y` send their outputs to `pipeline_z`.
 
@@ -616,7 +618,7 @@ def step(input_data):
     print(f"Received random number {random_num} and timestamp {timestamp}")
 ```
 
-`pipeline_z` has `source_pipeline_count` set to `2`, so it waits for data from both `pipeline_x` and `pipeline_y` before each iteration. The data is accessed by source pipeline name: `input_data["pipeline_x"]` and `input_data["pipeline_y"]`.
+The key difference here is that `pipeline_z` has `source_pipeline_count` set to `2`, which means it waits to receive data from both `pipeline_x` and `pipeline_y` before beginning each iteration. The incoming data is accessed using the source pipeline names as dictionary keys: `input_data["pipeline_x"]` and `input_data["pipeline_y"]`.
 
 When these three pipelines run together, they produce the following output:
 
@@ -644,15 +646,15 @@ Received random number 15 and timestamp 1702393847
 (continues...)
 ```
 
-`pipeline_z` only processes data after receiving input from both sources. DPorch waits for all expected source pipelines before starting each iteration.
+Notice how `pipeline_z` only processes data after receiving input from both sources. This synchronization is automatic—DPorch waits until all expected source pipelines have transmitted their data before starting the iteration.
 
-### Diamond Pipeline Topology Example
+## Diamond Pipeline Topology Example
 
 In this example, `pipeline_a` generates numbers and sends them to both `pipeline_b` and `pipeline_c`. Each of these pipelines performs a different mathematical operation, then both send their results to `pipeline_d`, which combines them.
 
 <img src="/.github/images/diamond-ex.svg" width=480 alt="Diagram showing pipeline_a pointing to both pipeline_b and pipeline_c, which both point to pipeline_d">
 
-#### pipeline_a - Number Generator
+### pipeline_a - Number Generator
 
 **pipeline_a.json**
 ```json
@@ -680,7 +682,7 @@ def step():
 
 `pipeline_a` generates incrementing numbers and sends each one to both `pipeline_b` and `pipeline_c`.
 
-#### pipeline_b - Doubler
+### pipeline_b - Doubler
 
 **pipeline_b.json**
 ```json
@@ -703,7 +705,7 @@ def step(input_data):
 
 `pipeline_b` receives numbers from `pipeline_a`, doubles them, and sends the result to `pipeline_d`.
 
-#### pipeline_c - Squarer
+### pipeline_c - Squarer
 
 **pipeline_c.json**
 ```json
@@ -726,7 +728,7 @@ def step(input_data):
 
 `pipeline_c` receives numbers from `pipeline_a`, squares them, and sends the result to `pipeline_d`.
 
-#### pipeline_d - Combiner
+### pipeline_d - Combiner
 
 **pipeline_d.json**
 ```json
@@ -749,7 +751,7 @@ def step(input_data):
 
 `pipeline_d` waits for data from both `pipeline_b` and `pipeline_c`, then combines the results by adding them together.
 
-#### Output
+### Output
 
 When these four pipelines run together, they produce the following output:
 
@@ -789,8 +791,49 @@ pipeline_d: Received doubled=8 and squared=16, sum=24
 (continues...)
 ```
 
-`pipeline_d` processes data only after receiving input from both `pipeline_b` and `pipeline_c`. For example, when the input number is 3:
+Notice how `pipeline_d` only processes data after receiving input from both `pipeline_b` and `pipeline_c`. For example, when the original number is 3:
 - `pipeline_b` doubles it to 6
 - `pipeline_c` squares it to 9
 - `pipeline_d` receives both and adds them: 6 + 9 = 15
 
+## Graph Secret and Message Security
+
+Pipeline input is deserialized with Python's `pickle` module, which can run arbitrary code while loading data. A pipeline must therefore only accept data from pipelines you trust. DPorch enforces this with a **graph secret**: a random 256-bit key that every machine in a pipeline graph shares.
+
+**Setting it up**
+
+1. Run `dporch prefs -g` on one machine. It saves a new secret and displays it once.
+2. Run `dporch prefs -s` on every other machine and paste the value. The prompt hides the input, which keeps the secret off the screen and out of your shell history.
+
+The secret is stored in the preferences file (`dporch prefs -f` shows its location) and is never displayed again. To change it, generate a new one and enter it on the other machines again. Pipelines that still hold the old secret will no longer connect.
+
+**What it does**
+
+* **Only pipelines with the same secret connect.** During discovery, the source and the target pipeline each prove to the other that they hold the secret. A pipeline without it can neither send data to your pipelines nor receive their output.
+* **Every message is encrypted and authenticated.** Each sending pipeline creates a new key every time it starts and hands it to its targets during discovery. Messages are encrypted with AES-256-GCM, so they cannot be read or altered on the network. The key is kept in memory only.
+* **Every message is numbered.** A message that fails authentication, comes from an unknown sender, or repeats an earlier number is dropped and logged as a warning, and the pipeline keeps running. If numbers are skipped, the pipeline logs how many messages from that source were missed and continues.
+
+**Running without a secret**
+
+`dporch run` refuses to start a pipeline that has sources or targets when no graph secret is set. A pipeline with neither never talks to another pipeline and needs no secret.
+
+To run connected pipelines without a secret, for example on an isolated test network, add `--insecure`:
+```powershell
+dporch run pipeline_a.json pipeline_b.json --insecure
+```
+
+In this mode any device on the network can send data to your pipelines, which is enough to run code on your machine, and can read what they send. Messages are still numbered. `--insecure` applies even when a secret is set, and a pipeline running with a secret never connects to one running with `--insecure`: every pipeline in a graph must use the same mode.
+
+> [!IMPORTANT]
+> The message format changed with this feature. Every pipeline in a graph must run the same version of DPorch.
+
+# Additional Documentation
+
+For detailed technical documentation, including threading model, design patterns, and implementation details, see [ARCHITECTURE.md](/docs/ARCHITECTURE.md).
+
+# Contributing
+
+Contributions are welcome! Please feel free to submit issues or pull requests.
+
+# License
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for more details.

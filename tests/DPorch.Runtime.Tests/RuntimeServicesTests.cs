@@ -1,6 +1,7 @@
 using DPorch.Classes;
 using DPorch.Classes.Logging;
 using DPorch.Logging;
+using DPorch.Runtime.Networking.Security;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace DPorch.Runtime.Tests;
@@ -37,6 +38,42 @@ public class RuntimeServicesTests
 
         // Assert
         Assert.NotNull(provider);
+    }
+
+    [Fact]
+    public void GetServiceProvider_WithGraphSecret_RegistersIPipelineBuilder()
+    {
+        // Arrange
+        var graphSecret = GraphSecret.Generate();
+
+        // Act
+        var provider = RuntimeServices.GetServiceProvider(graphSecret);
+        var builder = provider.GetService<IPipelineBuilder>();
+
+        // Assert
+        Assert.NotNull(builder);
+        Assert.IsType<PipelineBuilder>(builder);
+    }
+
+    [Fact]
+    public void GetServiceProvider_WithGraphSecret_BuilderCreatesNetworkSteps()
+    {
+        // Arrange
+        var provider = RuntimeServices.GetServiceProvider(GraphSecret.Generate());
+        var builder = provider.GetRequiredService<IPipelineBuilder>();
+
+        // Act - the step factories are only invoked here, so this is where a wiring mistake would surface
+        var pipeline = builder
+            .SetName("secured_pipeline")
+            .SetInputStep("secured_pipeline", 1, 5557, "Ethernet", ["Ethernet"])
+            .SetDeserializeStep()
+            .AddScriptStep("script.py", "def step(x): return x")
+            .SetSerializeStep()
+            .SetOutputStep("secured_pipeline", ["target"], 5557, ["Ethernet"])
+            .Build();
+
+        // Assert
+        Assert.NotNull(pipeline);
     }
 
     [Fact]

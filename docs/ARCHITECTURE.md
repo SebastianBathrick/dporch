@@ -9,8 +9,10 @@ This document describes the core architectural patterns, threading model, and de
 - [Threading Model](#threading-model)
 - [Builder Pattern](#builder-pattern)
 - [Network Discovery](#network-discovery)
+- [Link Security](#link-security)
 - [Python Integration](#python-integration)
 - [Dependency Injection](#dependency-injection)
+- [Error Handling](#error-handling)
 
 ## Core Design Patterns
 
@@ -61,20 +63,21 @@ Each pipeline runs on an isolated thread with three distinct stages:
 - Runs in a continuous loop checking the cancellation token
 - Each iteration executes steps sequentially (see [Data Flow](#data-flow))
 - Loop continues until `CancellationToken` is signaled
-- Completes the current iteration before moving to End stage
+- Cancellation is also checked between steps, so an in-flight iteration is abandoned at the next check instead of running to completion
 
 ### 3. End Stage
 **Purpose:** Clean up resources and any other user-defined end logic before thread termination.
 
 **What happens:**
-- Called once after final iteration completes
+- Called once after the iteration loop stops because of cancellation
+- Skipped when `Awake()` or an iteration fails with any other exception (see [Error Handling](#error-handling))
 - Steps release resources (close sockets, dispose objects, terminate threads)
-- Exceptions logged but not propagated (thread terminating anyway)
+- Exceptions are logged, set on `exitTcs`, and rethrown from the pipeline thread
 
 **Examples:**
 - `TcpInputStep` joins the background receiver thread
 - `PythonScriptStep` optionally calls the user's `end()` function
-- `TcpOutputStep` cancels the background sender thread
+- `TcpOutputStep` completes its send queue and joins the background sender thread
 
 ## Step Types and Data Flow
 
@@ -119,6 +122,7 @@ OutputStep.Send()
 
 ### Step Configuration Requirements
 
+- **A pipeline name** must be assigned via `SetName()`
 - **At least one `IScriptStep`** is required (validated in `Pipeline.ValidateSteps()`)
 - **Input/Deserialize pairing:** If `InputStep` exists, `DeserializeStep` must exist (and vice versa)
 - **Serialize/Output pairing:** If `SerializeStep` exists, `OutputStep` must exist (and vice versa)
@@ -147,8 +151,8 @@ OutputStep.Send()
 ### Cancellation Behavior
 
 When cancellation is requested:
-1. Iteration loop condition (`!cancelTkn.IsCancellationRequested`) becomes false
-2. Current iteration completes fully
+1. The iteration loop stops, either because its condition (`!cancelTkn.IsCancellationRequested`) becomes false or because an `OperationCanceledException` is thrown mid-iteration
+2. Mid-iteration, `cancelTkn.ThrowIfCancellationRequested()` runs after each step and blocking steps such as `TcpInputStep.Receive()` throw when cancelled, so the remaining steps of the current iteration do not run
 3. `EndSteps()` is called to clean up all resources
 4. `exitTcs.SetResult()` signals completion to client
 5. Thread terminates
@@ -171,7 +175,7 @@ When cancellation is requested:
 ```csharp
 var pipeline = builder
     .SetName("my_pipeline")
-    .SetInputStep("my_pipeline", sourcesCount: 2, discoveryPort: 5000, "Ethernet", ["Wi-Fi"])
+    .SetInputStep("my_pipeline", sourcePipesCount: 2, discoveryPort: 5000, "Ethernet", ["Wi-Fi"])
     .SetDeserializeStep()
     .AddScriptStep("script1", "def step(x): return x * 2")
     .AddScriptStep("script2", "def step(x): return x + 10")
@@ -213,32 +217,112 @@ Pipelines discover each other on the local network using UDP beacons and TCP con
 
 1. **Input Pipeline (Receiver):**
    - Binds a `PullSocket` to a random TCP port
-   - Creates a `UdpBeacon` that broadcasts `BeaconInfo(name, port)` via UDP
-   - Waits for expected number of source pipelines to connect
-   - Receives `InputSourcePipelineInfo(name, guid)` from each source
-   - Sends back TCP URI as acknowledgement
-   - Stores source GUIDs for message routing
+   - Creates a `UdpBeacon`, which opens a separate `TcpListener` for handshakes and broadcasts `BeaconInfo(name, listenerPort)` via UDP on the discovery port
+   - Waits for expected number of source pipelines to complete the [discovery handshake](#discovery-handshake) on the listener
+   - Receives a `HandshakeRequest` from each source: its `InputSourcePipelineInfo(name, guid)` and, with a graph secret, its session key
+   - Sends back the `PullSocket` TCP URI as acknowledgement
+   - Stores source GUIDs for message routing and builds an `InboundMessageGate` that checks every incoming message
+   - A connection that fails the handshake is logged and ignored, and the beacon keeps waiting
 
 2. **Output Pipeline (Sender):**
-   - Creates a `UdpFinder` listening for target pipeline beacons
-   - Waits to discover all target pipeline beacons
-   - Sends `InputSourcePipelineInfo(name, guid)` to each target
+   - Creates a new GUID and, with a graph secret, a new random 256-bit session key
+   - Creates a `UdpFinder` listening on the discovery port for target pipeline beacons. Packets that are not valid beacons are ignored
+   - Waits to discover each target pipeline's beacon, one target at a time
+   - Connects to each beacon's listener port and runs the discovery handshake, sending its `HandshakeRequest`
    - Receives TCP URI acknowledgement from each target
+   - A beacon that fails the handshake is logged and skipped (it is retried after two seconds), and the finder keeps listening for a genuine beacon with that name
    - Connects `PushSocket` to all target TCP URIs
 
 ### Message Format
 
 Messages use a two-frame NetMQ format:
 - **Frame 0:** Source pipeline GUID (16 bytes) for identification
-- **Frame 1:** Serialized data payload (pickle format)
+- **Frame 1:** `version (1 byte) | counter (8 bytes, big-endian) | body`
+  - **Version 1:** the body is the serialized data payload (pickle format). Used when running without a graph secret
+  - **Version 2:** the body is the payload encrypted with AES-256-GCM, followed by the 16-byte authentication tag
 
-This allows receivers to identify which source sent each message and route it correctly.
+The GUID allows receivers to identify which source sent each message and route it correctly. The counter starts at 0 for every run of a sending pipeline and increases by one per message. A message is numbered and encrypted once and the same bytes are sent to every target.
 
 ### Network Interfaces
 
-Both `TcpInputStep` and `TcpOutputStep` accept network interface names (e.g., "Ethernet", "Wi-Fi"):
-- **Input:** Binds TCP socket to the specified interface's IP
-- **Output:** Uses specified interfaces for UDP beacon listening
+Only `TcpInputStep` uses network interface names (e.g., "Ethernet", "Wi-Fi"):
+- **`inNetIface`:** The `PullSocket` binds to this interface's first non-loopback IPv4 address
+- **`outNetIfaces`:** Passed to `UdpBeacon`, which broadcasts on each of these interfaces that is operational
+
+`TcpOutputStep` takes no interface names. Its `UdpFinder` listens for beacons on all interfaces (`IPAddress.Any`), and the `inNetIfaces` argument of `IPipelineBuilder.SetOutputStep()` is not forwarded to the output step factory.
+
+## Link Security
+
+**Related files** (all in [`Networking/Security`](../src/DPorch.Runtime/Networking/Security)):
+- [`GraphSecret`](../src/DPorch.Runtime/Networking/Security/GraphSecret.cs) - Generates and parses the shared secret
+- [`DiscoveryHandshake`](../src/DPorch.Runtime/Networking/Security/DiscoveryHandshake.cs) - Authenticated exchange between finder and beacon
+- [`HandshakeRequest`](../src/DPorch.Runtime/Networking/Security/HandshakeRequest.cs) - What a source sends its target: identity and session key
+- [`IMessageCipher`](../src/DPorch.Runtime/Networking/Security/IMessageCipher.cs), [`AesGcmMessageCipher`](../src/DPorch.Runtime/Networking/Security/AesGcmMessageCipher.cs), [`PlaintextMessageCipher`](../src/DPorch.Runtime/Networking/Security/PlaintextMessageCipher.cs) - Seal and open a message body
+- [`MessageEnvelope`](../src/DPorch.Runtime/Networking/Security/MessageEnvelope.cs) - Packs and unpacks `version | counter | body`
+- [`OutboundMessageProtector`](../src/DPorch.Runtime/Networking/Security/OutboundMessageProtector.cs) - Sender side: numbers and seals each message
+- [`InboundMessageVerifier`](../src/DPorch.Runtime/Networking/Security/InboundMessageVerifier.cs), [`MessageSequenceTracker`](../src/DPorch.Runtime/Networking/Security/MessageSequenceTracker.cs) - Receiver side, per source: opens a message and checks its counter
+- [`InboundMessageGate`](../src/DPorch.Runtime/Networking/Security/InboundMessageGate.cs) - Receiver side: routes a message to its source's verifier, and logs and counts drops
+- [`RunSecurity`](../src/DPorch.CLI/RunSecurity.cs) - Decides in the CLI whether a pipeline may run and with which secret
+
+Incoming data is deserialized with `pickle`, which can execute code, so a pipeline must not deserialize anything from a peer it cannot trust. Link security therefore sits in the TCP steps, in front of the message queue: a message is authenticated on the background receive thread before it is queued and long before `PickleDeserializeStep` sees it. It is not a pipeline step, and DPorch.Core is not aware of it.
+
+Only .NET's built-in `System.Security.Cryptography` is used (`AesGcm`, `HKDF`, `ECDiffieHellman`, `RandomNumberGenerator`).
+
+### Keys
+
+| Key | Lifetime | Where it lives | Purpose |
+|---|---|---|---|
+| Graph secret (32 random bytes) | Until the user replaces it | Preferences file as Base64 (`graph_secret`) | Proves membership of the graph during the handshake. Never sent and never used to encrypt data directly |
+| Ephemeral ECDH keys (P-256) | One handshake | Memory | Give each handshake unique keys, so a recorded handshake cannot be replayed, or decrypted later if the secret leaks |
+| Handshake keys (2 × 32 bytes) | One handshake | Memory | Encrypt the request and the acknowledgement, one key per direction |
+| Session key (32 random bytes) | One run of a sending pipeline | Memory, on the sender and its targets | Encrypts every data message of that sender |
+
+A sender creates its session key in `TcpOutputStep.Awake()`, next to its GUID. Because both are new for every run, a counter value is never used twice with the same key.
+
+The graph secret reaches the steps through `RuntimeServices.GetServiceProvider(graphSecret)`, which passes it to the `TcpInputStep` and `TcpOutputStep` factory lambdas. `null` means no secret: the steps then use the same code paths with `PlaintextMessageCipher` and an unauthenticated handshake.
+
+### Discovery Handshake
+
+`UdpFinder` (initiator) and `UdpBeacon` (responder) run `DiscoveryHandshake` over the TCP connection to the beacon's listener. Every frame is prefixed with its length as a 4-byte big-endian integer (at most 4096 bytes), and the whole exchange must finish within five seconds.
+
+1. **Initiator → responder:** protocol version, mode (secure or insecure), target pipeline name, ephemeral public key
+2. **Responder → initiator:** protocol version, mode, ephemeral public key
+3. **Both** derive the handshake keys:
+   - `ikm` = ECDH agreement of the two ephemeral keys, hashed with SHA-256
+   - `prk` = `HKDF-Extract(ikm, salt: graph secret)`
+   - one key per direction = `HKDF-Expand(prk, info: direction label + SHA-256(frame 1 + frame 2))`
+4. **Initiator → responder:** the `HandshakeRequest` (name, GUID, session key), encrypted with AES-256-GCM using the hash of frames 1 and 2 as associated data
+5. **Responder → initiator:** the acknowledgement (the `PullSocket` URI), encrypted the same way with the other key
+
+What this provides:
+- **Mutual authentication.** Deriving the keys requires the graph secret, so a peer without it cannot produce a request the target accepts, or an acknowledgement the source accepts.
+- **No replay and forward secrecy.** The keys depend on fresh ephemeral keys from both sides, which are discarded afterwards.
+- **No redirection.** The target name is part of frame 1 and therefore of the key derivation, and a beacon refuses a handshake meant for another pipeline.
+- **No downgrade.** Both sides state their mode in the first two frames and refuse a peer in the other mode. The log on each side says which side lacks the secret.
+
+Without a graph secret, the same frames are exchanged with empty keys and frames 4 and 5 in the clear.
+
+### Receiving a Message
+
+`TcpInputStep`'s background thread hands every received message to `InboundMessageGate.TryAccept()` and only queues what it accepts. The checks run in this order:
+
+1. The message has exactly two frames, and frame 0 is a 16-byte GUID
+2. The GUID belongs to a source that completed the handshake
+3. Frame 1 has a header, and its version matches this pipeline's mode (a plaintext message is never accepted by a pipeline with a graph secret)
+4. The body decrypts and authenticates with that source's session key. The nonce is the counter, and the GUID and version are the associated data, so none of them can be altered
+5. The counter is checked against the next one expected from that source:
+   - **equal:** accepted
+   - **greater:** accepted, and a warning reports how many messages were missed
+   - **smaller:** dropped as a replay or duplicate
+
+A message that fails any check is dropped and counted. The first drop and every 1000th are logged as warnings and the rest at trace level. A dropped message never faults the pipeline.
+
+### What Is Not Covered
+
+- The graph secret proves membership only. Any holder can claim any pipeline name
+- The secret is stored unencrypted in the preferences file
+- Discovery beacons (`BeaconInfo`) are unauthenticated UDP broadcasts. A forged beacon cannot complete the handshake, but pipeline names and listener ports are visible on the network
+- A source that connects after discovery has finished is not admitted, and a restarted pipeline cannot rejoin a running graph
 
 ## Python Integration
 
@@ -253,7 +337,7 @@ Both `TcpInputStep` and `TcpOutputStep` accept network interface names (e.g., "E
 `PythonScriptStep` integrates user Python scripts using Python.NET:
 
 **Module Loading:**
-- Each script becomes a Python module with its name as `__name__`
+- Each script becomes a Python module named after its file name (e.g. `generate_number.py`), which is also its `PythonGil` module cache key
 - Top-level code executes once during `Awake()`
 - Module state persists across iterations
 
@@ -300,9 +384,12 @@ PythonGil.Initialize(pythonDllPath, projRootDir, logger);
 
 **Module Operations:**
 ```csharp
-PythonGil.AddModule(moduleName, sourceCode, stdoutRedirect);
-PyObject result = PythonGil.CallFunction(moduleName, "step", argument);
+// Pass source code to execute, or null code plus an import name to load from sys.path
+PythonGil.AddModule(moduleCacheKey, moduleCode, moduleImportName);
+PyObject result = PythonGil.CallFunction(moduleCacheKey, "step", argument);
 ```
+
+Python's `sys.stdout` and `sys.stderr` are redirected to the .NET console once, inside `Initialize()`.
 
 ## Dependency Injection
 
@@ -313,7 +400,7 @@ PyObject result = PythonGil.CallFunction(moduleName, "step", argument);
 - [`PickleSerializeStep`](../src/DPorch.Runtime/Steps/PickleSerializeStep.cs) - Pickle serialization
 - [`PickleDeserializeStep`](../src/DPorch.Runtime/Steps/PickleDeserializeStep.cs) - Pickle deserialization
 
-`RuntimeServices.GetServiceProvider()` configures all dependencies:
+`RuntimeServices.GetServiceProvider(byte[]? graphSecret = null)` configures all dependencies. The optional graph secret is captured by the two TCP step lambdas (see [Link Security](#link-security)):
 
 ```csharp
 var serviceCollection = new ServiceCollection();
@@ -327,16 +414,22 @@ serviceCollection.AddTransient<ILogger, ConsoleLogger>(sp => {
 
 // Pipeline builder with factory delegates
 serviceCollection.AddTransient<IPipelineBuilder, PipelineBuilder>(sp => {
-    return new PipelineBuilder(
-        new Pipeline(sp.GetRequiredService<ILogger>()) { ScriptSteps = [] },
+    var builder = new PipelineBuilder(
+        new Pipeline(),
         (pipeName, srcPipesCount, discoverPort, inNetIface, outNetIfaces) => 
-            new TcpInputStep(pipeName, srcPipesCount, discoverPort, inNetIface, outNetIfaces, sp.GetRequiredService<ILogger>()),
+            new TcpInputStep(pipeName, srcPipesCount, discoverPort, inNetIface, outNetIfaces, sp.GetRequiredService<ILogger>(),
+                graphSecret),
         () => new PickleSerializeStep(),
         (name, code) => new PythonScriptStep(name, code, [new DeltaTimePythonVariable()], sp.GetRequiredService<ILogger>()),
         () => new PickleDeserializeStep(),
         (pipeName, outTargPipes, discoveryPort) => 
-            new TcpOutputStep(pipeName, outTargPipes, discoveryPort, sp.GetRequiredService<ILogger>())
+            new TcpOutputStep(pipeName, outTargPipes, discoveryPort, sp.GetRequiredService<ILogger>(), graphSecret)
     );
+
+    // The pipeline's logger is assigned through the builder, not the Pipeline constructor
+    builder.SetLogger(sp.GetRequiredService<ILogger>());
+
+    return builder;
 });
 
 return serviceCollection.BuildServiceProvider();
@@ -359,15 +452,19 @@ When implementing new step types:
 - Thread startup timeout (5 seconds) returns `false`
 
 ### Iteration Errors
-- Exceptions during iteration trigger immediate cleanup via `EndSteps()`
-- Exception is set on `exitTcs` for client handling
-- Thread terminates after cleanup completes
+- Exceptions other than `OperationCanceledException` thrown by `Awake()` or an iteration are logged and set on `exitTcs` for client handling
+- `EndSteps()` is **not** called in this case, because the steps may be in an invalid state for end logic
+- Thread terminates immediately afterwards
 
 ### End Stage Errors
-- Exceptions in `End()` are logged but allowed to propagate
-- Thread is terminating anyway, so exceptions are expected
-- Prevents cascading failures during cleanup
+- Exceptions in `End()` are logged and set on `exitTcs` if it has not already completed
+- The exception is then rethrown from the pipeline thread
+
+### Network Errors
+- A failed discovery handshake is logged as a warning and discovery continues, on both the beacon and the finder
+- A received message that is malformed, from an unknown sender, in the wrong mode, not authentic or a replay is dropped and logged, and the pipeline continues (see [Receiving a Message](#receiving-a-message))
+- `dporch run` refuses to start a pipeline with sources or targets when no valid graph secret is set, unless `--insecure` is passed
 
 ---
 
-*Last updated: December 12, 2025*
+*Last updated: December 23, 2026*

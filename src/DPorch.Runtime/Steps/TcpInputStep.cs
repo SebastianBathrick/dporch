@@ -2,9 +2,9 @@
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
-using System.Text.Json;
 using DPorch.Logging;
 using DPorch.Runtime.Networking;
+using DPorch.Runtime.Networking.Security;
 using DPorch.Steps;
 using NetMQ;
 using NetMQ.Sockets;
@@ -14,13 +14,20 @@ namespace DPorch.Runtime.Steps;
 /// <summary>
 ///     Receives serialized data from source pipelines over TCP using NetMQ PullSocket and UDP discovery.
 /// </summary>
+/// <remarks>
+///     Only messages from sources that completed the discovery handshake are queued, and each source's message
+///     counter is checked for missed and repeated messages. When <paramref name="graphSecret" /> is provided,
+///     sources must prove they hold the same secret during discovery and every message must be encrypted with the
+///     key that source supplied.
+/// </remarks>
 public class TcpInputStep(
     string pipeName,
     int srcPipesCount,
     int discoverPort,
     string inNetIface,
     string[] outNetIfaces,
-    ILogger log) : IInputStep
+    ILogger log,
+    byte[]? graphSecret = null) : IInputStep
 {
     const string TcpProtocol = "tcp://";
     const int ExpectedMessageFrameCount = 2;
@@ -35,6 +42,7 @@ public class TcpInputStep(
 
 
     NetworkMessageContainer? _msgContainer;
+    InboundMessageGate? _msgGate;
     Thread? _receiverThread;
 
     /// <inheritdoc />
@@ -57,12 +65,17 @@ public class TcpInputStep(
         using var beacon = new UdpBeacon(
             pipeName, 
             sockUriBytes, 
-            srcPipesCount, 
-            discoverPort, 
-            outNetIfaces, 
-            StepCancellationToken ?? throw new NullReferenceException("Null cancellation token in TCP input step"), 
+            srcPipesCount,
+            discoverPort,
+            outNetIfaces,
+            graphSecret,
+            StepCancellationToken ?? throw new NullReferenceException("Null cancellation token in TCP input step"),
             log);
-        
+
+        if (graphSecret == null)
+            log.Warn("{Name} is receiving without a graph secret: any pipeline on the network can send it data",
+                pipeName);
+
         var connInfoList = beacon.DiscoverAsync().GetAwaiter().GetResult();
         var connCount = connInfoList?.Count ?? 0;
         
@@ -76,8 +89,10 @@ public class TcpInputStep(
         log.Debug("TCP input module received {Count} connections", connCount);
 
         // Create a container that has queues for each source pipeline
-        _msgContainer = new NetworkMessageContainer(connInfoList.Select(j =>
-            JsonSerializer.Deserialize<InputSourcePipelineInfo>(j)).ToList());
+        _msgContainer = new NetworkMessageContainer(connInfoList.Select(r => r.Source).ToList());
+
+        // Only messages that these sources could have produced will be let into the queues
+        _msgGate = new InboundMessageGate(connInfoList, log);
 
         // Begin moving any incoming messages to the container in the background
         _receiverThread = new Thread(() => ReceiveInBackground(_sock))
@@ -158,6 +173,9 @@ public class TcpInputStep(
             if (_msgContainer == null)
                 throw new NullReferenceException("Null message container in TCP input thread");
 
+            if (_msgGate == null)
+                throw new NullReferenceException("Null message gate in TCP input thread");
+
             // Reuse frame list to avoid excessive garbage collection
             var frames = new List<byte[]>();
 
@@ -170,11 +188,12 @@ public class TcpInputStep(
                     continue;
                 }
 
-                // Message -> Guid (Frame 0), Output Data (Frame 1)
-                var guid = new Guid(frames.First());
+                // Message -> Guid (Frame 0), Version + Counter + Output Data (Frame 1)
+                // Anything that is not a genuine, new message from a known source is dropped and logged by the gate
+                if (_msgGate.TryAccept(frames, out var guid, out var outputData))
+                    // Enqueue message mapped to the input source pipeline's Guid
+                    _msgContainer.Enqueue(guid, outputData);
 
-                // Enqueue message mapped to the input source pipeline's Guid
-                _msgContainer.Enqueue(guid, frames.Last());
                 frames.Clear();
             }
 
@@ -202,6 +221,7 @@ public class TcpInputStep(
         finally
         {
             sock.Dispose();
+            _msgGate?.Dispose();
         }
     }
 

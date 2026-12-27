@@ -1,6 +1,7 @@
 using System.Net.NetworkInformation;
 using DPorch.CLI.Commands.Settings;
 using DPorch.CLI.Preferences;
+using DPorch.Runtime.Networking.Security;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -61,6 +62,12 @@ sealed class PreferencesCommand : Command<PreferencesCommandSettings>
             return ErrorExitCode;
 
         if (settings.OutNetInterfaces && !TrySaveOutputNetInterfaces(manager, prefs))
+            return ErrorExitCode;
+
+        if (settings.GenerateSecret && !TrySaveGeneratedGraphSecret(manager, prefs))
+            return ErrorExitCode;
+
+        if (settings.EnterSecret && !TrySaveEnteredGraphSecret(manager, prefs))
             return ErrorExitCode;
 
         return SuccessExitCode;
@@ -130,6 +137,11 @@ sealed class PreferencesCommand : Command<PreferencesCommandSettings>
         }
 
         AnsiConsole.Markup("[green]Preferences file setup complete![/]\n");
+
+        if (string.IsNullOrWhiteSpace(userPrefs.GraphSecret))
+            AnsiConsole.Markup(
+                "[dim]Pipelines that connect to other pipelines also need a graph secret. Generate one with[/] " +
+                "[cyan]prefs -g[/][dim], or enter one from another machine with[/] [cyan]prefs -s[/]\n");
     }
 
     static bool TrySavePythonDll(PreferencesManager manager, UserPreferences prefs, string path)
@@ -232,12 +244,78 @@ sealed class PreferencesCommand : Command<PreferencesCommandSettings>
         }
     }
 
+    static bool TrySaveGeneratedGraphSecret(PreferencesManager manager, UserPreferences prefs)
+    {
+        try
+        {
+            // Replacing a secret cuts this machine off from every pipeline still using the old one
+            if (!string.IsNullOrWhiteSpace(prefs.GraphSecret) &&
+                !AnsiConsole.Confirm(
+                    "A graph secret is already set. Pipelines on machines that keep the current secret will no " +
+                    "longer connect to this one. Replace it?", false))
+            {
+                AnsiConsole.MarkupLine("[cyan]Skipped:[/] [dim]Graph secret unchanged[/]");
+
+                return true;
+            }
+
+            var secretText = GraphSecret.ToText(GraphSecret.Generate());
+
+            prefs.GraphSecret = secretText;
+            manager.SavePreferences(prefs);
+
+            AnsiConsole.MarkupLine("[green]Saved:[/] Graph secret");
+            AnsiConsole.MarkupLine(
+                "Enter this value on every other machine in the graph using [cyan]prefs -s[/]. Anyone who has " +
+                "it can join the graph, so share it privately:");
+            AnsiConsole.WriteLine();
+            AnsiConsole.WriteLine(secretText);
+            AnsiConsole.WriteLine();
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AnsiConsole.MarkupLine("[red]Error:[/] Failed to save graph secret: [yellow]{0}[/]", ex.Message);
+
+            return false;
+        }
+    }
+
+    static bool TrySaveEnteredGraphSecret(PreferencesManager manager, UserPreferences prefs)
+    {
+        try
+        {
+            // Prompted for and hidden so the secret does not end up on screen or in the shell's history
+            var secretText = AnsiConsole.Prompt(new TextPrompt<string>("Paste the graph secret:").Secret().Validate(
+                s => GraphSecret.TryParse(s, out _)
+                    ? ValidationResult.Success()
+                    : ValidationResult.Error(
+                        "That is not a graph secret. Generate one with prefs -g on one machine and paste the " +
+                        "value it displays.")));
+
+            prefs.GraphSecret = secretText.Trim();
+            manager.SavePreferences(prefs);
+            AnsiConsole.MarkupLine("[green]Saved:[/] Graph secret");
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AnsiConsole.MarkupLine("[red]Error:[/] Failed to save graph secret: [yellow]{0}[/]", ex.Message);
+
+            return false;
+        }
+    }
+
     static bool HasAnyModificationFlag(PreferencesCommandSettings settings)
     {
         return settings.PythonDllPath != null ||
                settings.DiscoverPort.HasValue ||
                settings.InNetInterface ||
                settings.OutNetInterfaces ||
+               settings.GenerateSecret ||
+               settings.EnterSecret ||
                settings.ShowPath;
     }
 
@@ -262,6 +340,10 @@ sealed class PreferencesCommand : Command<PreferencesCommandSettings>
             ? string.Join(", ", prefs.OutputNetInterfaces)
             : "[dim](not set)[/]";
         AnsiConsole.MarkupLine($"  [bold]Output Network Interfaces:[/] {outputInterfacesDisplay}");
+
+        // The secret itself is never displayed here
+        var graphSecretDisplay = !string.IsNullOrWhiteSpace(prefs.GraphSecret) ? "(set)" : "[dim](not set)[/]";
+        AnsiConsole.MarkupLine($"  [bold]Graph Secret:[/] {graphSecretDisplay}");
         AnsiConsole.MarkupLine("");
     }
 

@@ -37,8 +37,19 @@ public sealed class PreferencesCommandSettings : CommandSettings
     [CommandOption(CommandsInfo.PrefsShowPathOption)]
     public bool ShowPath { get; init; }
 
+    [Description(CommandsInfo.PrefsGenerateSecretDescription)]
+    [CommandOption(CommandsInfo.PrefsGenerateSecretOption)]
+    public bool GenerateSecret { get; init; }
+
+    [Description(CommandsInfo.PrefsEnterSecretDescription)]
+    [CommandOption(CommandsInfo.PrefsEnterSecretOption)]
+    public bool EnterSecret { get; init; }
+
     public override ValidationResult Validate()
     {
+        if (GenerateSecret && EnterSecret)
+            return ValidationResult.Error("Choose either generating a graph secret or entering one, not both.");
+
         // Validate PythonDllPath if provided
         if (PythonDllPath != null)
         {
