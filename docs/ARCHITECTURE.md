@@ -329,6 +329,7 @@ A message that fails any check is dropped and counted. The first drop and every 
 **Related files:**
 - [`PythonScriptStep`](../src/DPorch.Runtime/Steps/PythonScriptStep.cs) - Python script execution
 - [`PythonGIL`](../src/DPorch.Runtime/Python/PythonGIL.cs) - GIL management and module operations
+- [`PythonDllLocator`](../src/DPorch.Runtime/Python/PythonDllLocator.cs) - Finds a Python DLL when no path is set
 - [`IManagedPythonVariable`](../src/DPorch.Runtime/Python/ManagedVariables/IManagedPythonVariable.cs) - Managed variable interface
 - [`DeltaTimePythonVariable`](../src/DPorch.Runtime/Python/ManagedVariables/DeltaTimePythonVariable.cs) - Delta time variable implementation
 
@@ -390,6 +391,16 @@ PyObject result = PythonGil.CallFunction(moduleCacheKey, "step", argument);
 ```
 
 Python's `sys.stdout` and `sys.stderr` are redirected to the .NET console once, inside `Initialize()`.
+
+### Locating the Python DLL
+
+`RunCommand` calls `PythonDllLocator.Find()` when the `python_dll_path` preference is blank, and the setup wizard offers the result as its default answer. The search order is:
+1. The directories in `PATH`, in order. The first one with a usable DLL is selected
+2. The installations registered under `Software\Python` in the Windows registry (PEP 514). The newest usable version is selected
+
+A DLL is usable if its directory also contains `python.exe`, its version is within the range Python.NET supports (`PythonDllLocator.MinSupportedVersion` to `MaxSupportedVersion`), and it is built for the processor architecture of the current process. DLLs that fail the last two checks are listed in the error if nothing usable is found. `RunCommand` does not save the located path.
+
+A path that is set is never replaced, because scripts may depend on the packages of that installation. `RunCommand` checks it with `PythonDllLocator.GetStatus()` first. If it is missing, unsupported or for another architecture, the run stops with an error that names a usable DLL if one is found.
 
 ## Dependency Injection
 
@@ -467,4 +478,4 @@ When implementing new step types:
 
 ---
 
-*Last updated: December 23, 2026*
+*Last updated: January 2, 2027*

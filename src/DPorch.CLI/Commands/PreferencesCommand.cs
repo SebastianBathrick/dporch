@@ -2,6 +2,7 @@ using System.Net.NetworkInformation;
 using DPorch.CLI.Commands.Settings;
 using DPorch.CLI.Preferences;
 using DPorch.Runtime.Networking.Security;
+using DPorch.Runtime.Python;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -88,7 +89,9 @@ sealed class PreferencesCommand : Command<PreferencesCommandSettings>
         if (!AnsiConsole.Confirm("Would you like to set required preferences now?"))
             return;
 
-        var pythonDllPath = AnsiConsole.Prompt(new TextPrompt<string>("Please enter Python v3.7+ DLL path:").Validate(s =>
+        var pythonDllPrompt = new TextPrompt<string>(
+            $"Please enter Python v{PythonDllLocator.MinSupportedVersion} to v{PythonDllLocator.MaxSupportedVersion} " +
+            "DLL path:").Validate(s =>
         {
             if (string.IsNullOrWhiteSpace(s))
                 return ValidationResult.Error("Python DLL path cannot be empty.");
@@ -100,7 +103,13 @@ sealed class PreferencesCommand : Command<PreferencesCommandSettings>
                 return ValidationResult.Error("Python DLL file does not exist");
 
             return ValidationResult.Success();
-        }));
+        });
+
+        // Offer the located DLL as the answer given by pressing ENTER
+        if (PythonDllLocator.Find().DllPath is { } locatedDllPath)
+            pythonDllPrompt.DefaultValue(locatedDllPath);
+
+        var pythonDllPath = AnsiConsole.Prompt(pythonDllPrompt);
 
         if (!TrySavePythonDll(manager, userPrefs, pythonDllPath))
         {

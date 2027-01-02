@@ -140,6 +140,9 @@ public sealed class RunCommand : Command<RunCommandSettings>
             return null;
         }
 
+        if (!TryResolvePythonDll(prefs))
+            return null;
+
         var configDir = Path.GetDirectoryName(Path.GetFullPath(configPath)) ?? Directory.GetCurrentDirectory();
 
         return await BuildPipeline(config, prefs, configDir, graphSecret);
@@ -156,6 +159,65 @@ public sealed class RunCommand : Command<RunCommandSettings>
             "[red]Error:[/] Preferences file not found. Run the [cyan]prefs[/] command to create preferences.");
         return null;
 
+    }
+
+    /// <summary>
+    ///     Ensures the preferences hold a usable Python DLL path, searching for one if none is set.
+    /// </summary>
+    /// <remarks>
+    ///     A located path is not saved, so a later run still finds Python after it was updated or moved. A path the
+    ///     user set is never replaced, because scripts may depend on the packages of that installation.
+    /// </remarks>
+    static bool TryResolvePythonDll(UserPreferences prefs)
+    {
+        var isPathSet = !string.IsNullOrWhiteSpace(prefs.PythonDllPath);
+        var status = isPathSet ? PythonDllLocator.GetStatus(prefs.PythonDllPath) : PythonDllStatus.Missing;
+
+        if (status == PythonDllStatus.Usable)
+            return true;
+
+        var located = PythonDllLocator.Find();
+
+        if (!isPathSet && located.DllPath != null)
+        {
+            prefs.PythonDllPath = located.DllPath;
+            AnsiConsole.MarkupLine("[blue]Info:[/] No Python DLL path is set. Using [cyan]{0}[/]",
+                Markup.Escape(located.DllPath));
+
+            return true;
+        }
+
+        var problem = status switch
+        {
+            _ when !isPathSet => "No Python DLL path is set",
+            PythonDllStatus.Missing => "The Python DLL path that is set does not exist",
+            PythonDllStatus.UnsupportedVersion => "The Python DLL path that is set is for an unsupported version",
+            _ => "The Python DLL path that is set is not a DLL for this processor architecture"
+        };
+
+        AnsiConsole.MarkupLine("[red]Error:[/] {0}. DPorch needs Python {1} to {2}.", problem,
+            PythonDllLocator.MinSupportedVersion, PythonDllLocator.MaxSupportedVersion);
+
+        if (isPathSet)
+            AnsiConsole.MarkupLine("Path that is set: [yellow]{0}[/]", Markup.Escape(prefs.PythonDllPath));
+
+        if (located.DllPath != null)
+        {
+            AnsiConsole.MarkupLine("A usable Python was found. To use it, run:");
+
+            // Written without markup or wrapping so the command can be copied
+            Console.WriteLine($"  dporch prefs -p \"{located.DllPath}\"");
+
+            return false;
+        }
+
+        AnsiConsole.MarkupLine(
+            "No usable Python was found on this computer. Install one, or set its path with [cyan]prefs -p[/].");
+
+        foreach (var dllPath in located.UnusableDllPaths)
+            AnsiConsole.MarkupLine("[dim]Found, but not usable: {0}[/]", Markup.Escape(dllPath));
+
+        return false;
     }
 
     static async Task<PipelineConfig?> LoadPipelineConfig(string configPath)

@@ -9,7 +9,7 @@ DPorch is a distributed pipeline orchestration framework written in C# for build
 ### Technologies
 
 - **.NET 9.0** (C#)
-- **Python 3.7+** (via PythonNet)
+- **Python 3.11 to 3.15** (via PythonNet)
 - **NetMQ**, TCP/UDP (System.Net.Sockets)
 - **JSON** configuration (System.Text.Json)
 - **pickle** module
@@ -40,9 +40,9 @@ DPorch is a distributed pipeline orchestration framework written in C# for build
   - Required to run `dporch` and the tests
   - Verify installation: `dotnet --list-runtimes`
   
-- **Python 3.7 or later** - [Download here](https://www.python.org/downloads/)
+- **Python 3.11 to 3.15** - [Download here](https://www.python.org/downloads/)
   - Verify installation: `python --version`
-  - **Important**: Note the location of your Python DLL file (e.g., `python311.dll`) - you'll need this during setup
+  - DPorch looks for your Python DLL file (e.g., `python311.dll`) automatically. Note its location if you want to choose which Python is used
 # Quick Start Guide
 
 ## 1. Clone and Build
@@ -84,10 +84,15 @@ Press `y` and `ENTER` to continue.
 ## 3. Configure Settings
 
 **Python DLL Path**  
-Enter the path to your Python 3.7+ DLL:
+Enter the path to your Python 3.11 to 3.15 DLL:
 ```
-Please enter Python v3.7+ DLL path: C:\Users\Name\AppData\Local\Programs\Python\Python311\python311.dll
+Please enter Python v3.11 to v3.15 DLL path: C:\Users\Name\AppData\Local\Programs\Python\Python311\python311.dll
 ```
+
+If DPorch finds a supported Python installation, its DLL path is shown in parentheses. Press `ENTER` to accept it.
+
+> [!NOTE]
+> If no path is set, `dporch run` searches for a DLL each time it starts and displays the one it uses, without saving it. It uses the first supported Python in your `PATH`, or else the newest one registered with Windows. If a path is set but can't be used, `dporch run` stops and suggests a usable one. To set it later, use `dporch prefs -p <path>`.
 
 **Input Network Interface**  
 Select the interface where pipelines will listen for incoming TCP connections. It must have a non-loopback IPv4 address, so the loopback interface cannot be used. Use arrow keys to navigate, then press `ENTER`:

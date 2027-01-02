@@ -627,7 +627,7 @@ not_callable = 'I am a string'
     }
 
     [Fact]
-    public void IsFunction_WithNonExistentFunction_ThrowsInvalidOperationException()
+    public void IsFunction_WithNonExistentFunction_ReturnsFalse()
     {
         // Arrange
         const string pythonCode = "x = 1";
@@ -635,8 +635,8 @@ not_callable = 'I am a string'
 
         try
         {
-            // Act & Assert - IsFunction throws when the attribute doesn't exist
-            Assert.Throws<InvalidOperationException>(() => PythonGil.IsFunction(moduleKey, "non_existent", 0));
+            // Act & Assert - a script without the optional end() function must not cause an exception
+            Assert.False(PythonGil.IsFunction(moduleKey, "non_existent", 0));
         }
         finally
         {

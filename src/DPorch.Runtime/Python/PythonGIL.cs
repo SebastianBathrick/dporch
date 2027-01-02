@@ -133,12 +133,15 @@ public static partial class PythonGil
     /// </remarks>
     public static void Shutdown()
     {
-        using var gil = Get(nameof(Shutdown));
+        if (!PythonEngine.IsInitialized) throw new InvalidOperationException("Python engine is not initialized");
 
         try
         {
             Log?.Debug("Starting Python engine shutdown");
             ClearModuleCache();
+
+            // Must not be called while holding the GIL. Releasing the GIL afterwards would crash the process,
+            // because the interpreter it belongs to no longer exists
             PythonEngine.Shutdown();
             Log?.Debug("Python engine shutdown");
         }
@@ -286,12 +289,15 @@ public static partial class PythonGil
     ///     The unique cache key of the module to remove. This is the same
     ///     <paramref name="moduleCacheKey" /> that was used when the module was added via <see cref="AddModule" />.
     /// </param>
+    /// <exception cref="InvalidOperationException"> Thrown if the module is not in the cache. </exception>
     public static void RemoveModule(string moduleCacheKey)
     {
         using var gil = Get(nameof(RemoveModule));
 
-        ModuleCache.Remove(moduleCacheKey, out var moduleEntry);
-        moduleEntry?.Dispose();
+        if (!ModuleCache.TryRemove(moduleCacheKey, out var moduleEntry))
+            throw new InvalidOperationException($"{moduleCacheKey} is not cached in {nameof(PythonGil)}");
+
+        moduleEntry.Dispose();
         Log?.Debug("Python module {ModuleName} removed", moduleCacheKey);
     }
 
@@ -357,7 +363,8 @@ public static partial class PythonGil
         }
         catch (Exception ex)
         {
-            throw new InvalidOperationException($"Call to function {funcName} failed using {args.Length} arguments", ex);
+            throw new InvalidOperationException(
+                $"Call to function {funcName} in {moduleCacheKey} failed using {args.Length} arguments", ex);
         }
     }
 

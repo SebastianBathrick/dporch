@@ -12,33 +12,26 @@ namespace DPorch.Runtime.Tests.Python;
 /// </remarks>
 public class PythonGILFixture : IDisposable
 {
-    /// <summary>
-    ///     Path to the Python DLL. Update this to match your local Python installation.
-    /// </summary>
-    private const string PythonDllPath = @"C:\Users\Sebastian\AppData\Local\Programs\Python\Python311\python311.dll";
-
     private const string RelativeScriptDirectory = "Python/PythonGILTestScripts";
 
     public PythonGILFixture()
     {
-        if (!File.Exists(PythonDllPath))
-            throw new FileNotFoundException($"To unit test DPorch.Runtime, you must have Python 3.11 installed. " +
-                                            $"Update the PythonDllPath constant in {nameof(PythonGILFixture)} to point to your python311.dll. "
-                                            +
-                                            $"Expected path: {PythonDllPath}");
+        PythonPath = PythonDllLocator.Find().DllPath ?? throw new FileNotFoundException(
+            $"These tests need Python {PythonDllLocator.MinSupportedVersion} to " +
+            $"{PythonDllLocator.MaxSupportedVersion}, in PATH or registered with Windows by its installer.");
 
         var scriptsDir = GetTestScriptsDirectory();
 
         // Create scripts directory if it doesn't exist
         if (!Directory.Exists(scriptsDir)) Directory.CreateDirectory(scriptsDir);
 
-        PythonGil.Initialize(PythonDllPath, scriptsDir, NullLogger.Instance);
+        PythonGil.Initialize(PythonPath, scriptsDir, NullLogger.Instance);
     }
 
     /// <summary>
     ///     Gets the path to the Python DLL.
     /// </summary>
-    public string PythonPath => PythonDllPath;
+    public string PythonPath { get; }
 
     /// <summary>
     ///     Shuts down the Python GIL if it was initialized.
